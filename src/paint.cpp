@@ -78,6 +78,20 @@ void DrawRing(Graphics& g, REAL cx, REAL cy, REAL radius, REAL thickness, double
   g.DrawString(pct, -1, &font, textBox, &fmt, &text);
 }
 
+void DrawMinimizeButton(Graphics& g, int windowW) {
+  const REAL size = 18;
+  const REAL x = (REAL)windowW - (size * 2) - 15;
+  const REAL y = 8;
+  RectF box(x, y, size, size);
+  SolidBrush hover(Color(40, 255, 255, 255));
+  g.FillEllipse(&hover, box);
+  Pen xpen(Color(220, 248, 250, 252), 1.8f);
+  xpen.SetStartCap(LineCapRound);
+  xpen.SetEndCap(LineCapRound);
+  const REAL pad = 5;
+  g.DrawLine(&xpen, x + pad, y + size / 2 + 2, x + size - pad, y + size / 2 + 2);
+}
+
 void DrawCloseButton(Graphics& g, int windowW) {
   const REAL size = 18;
   const REAL x = (REAL)windowW - size - 10;
@@ -148,8 +162,22 @@ RECT GetCloseButtonRect(int windowW) {
   return r;
 }
 
+RECT GetMinimizeButtonRect(int windowW) {
+  RECT r;
+  r.left = windowW - 52;
+  r.top = 6;
+  r.right = windowW - 30;
+  r.bottom = 28;
+  return r;
+}
+
 bool HitTestCloseButton(int windowW, int x, int y) {
   RECT r = GetCloseButtonRect(windowW);
+  return x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+}
+
+bool HitTestMinimizeButton(int windowW, int x, int y) {
+  RECT r = GetMinimizeButtonRect(windowW);
   return x >= r.left && x < r.right && y >= r.top && y < r.bottom;
 }
 
@@ -191,6 +219,7 @@ void PaintWidget(HWND hwnd, HDC hdc, const AppState& state) {
   SolidBrush amber(Color(255, 251, 191, 36));
 
   g.DrawString(L"Cursor Token Monitor", -1, &title, PointF(12, 8), &mint);
+  DrawMinimizeButton(g, w);
   DrawCloseButton(g, w);
 
   // Tabs

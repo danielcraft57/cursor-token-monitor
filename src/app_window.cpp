@@ -14,11 +14,15 @@ constexpr int kCompactW = 340;
 constexpr int kCompactH = 230;
 constexpr int kExpandedW = 420;
 constexpr int kExpandedH = 420;
+
 constexpr UINT WM_APP_BILLING_DONE = WM_APP + 1;
 constexpr UINT WM_TRAYICON = WM_APP + 2;
+
 constexpr UINT ID_TRAY_SHOW = 1001;
 constexpr UINT ID_TRAY_REFRESH = 1002;
-constexpr UINT ID_TRAY_QUIT = 1003;
+constexpr UINT ID_TRAY_ALWAYS_TOP = 1003;
+constexpr UINT ID_TRAY_CLASSIC = 1004;
+constexpr UINT ID_TRAY_QUIT = 1005;
 
 NOTIFYICONDATAW gTray{};
 AppState* gState = nullptr;
@@ -51,6 +55,16 @@ void ShowTrayMenu(HWND hwnd) {
   AppendMenuW(menu, MF_STRING, ID_TRAY_SHOW, L"Afficher / masquer");
   AppendMenuW(menu, MF_STRING, ID_TRAY_REFRESH, L"Rafraichir");
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  
+  UINT topFlags = MF_STRING;
+  if (gState && gState->alwaysOnTop) topFlags |= MF_CHECKED;
+  AppendMenuW(menu, topFlags, ID_TRAY_ALWAYS_TOP, L"Toujours au premier plan");
+  
+  UINT classicFlags = MF_STRING;
+  if (gState && gState->useClassicFrame) classicFlags |= MF_CHECKED;
+  AppendMenuW(menu, classicFlags, ID_TRAY_CLASSIC, L"Cadre Windows classique");
+  
+  AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(menu, MF_STRING, ID_TRAY_QUIT, L"Quitter");
   SetForegroundWindow(hwnd);
   TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr);
@@ -66,7 +80,9 @@ void PositionTopRight(HWND hwnd, int width, int height) {
   const int margin = 12;
   int x = mi.rcWork.right - width - margin;
   int y = mi.rcWork.top + margin;
-  SetWindowPos(hwnd, HWND_TOPMOST, x, y, width, height, SWP_SHOWWINDOW);
+  
+  HWND zOrder = (gState && gState->alwaysOnTop) ? HWND_TOPMOST : HWND_NOTOPMOST;
+  SetWindowPos(hwnd, zOrder, x, y, width, height, SWP_SHOWWINDOW);
 }
 
 void RefreshBillingAsync(AppState* state) {
@@ -81,7 +97,6 @@ void RefreshBillingAsync(AppState* state) {
       snap.error = token.error.empty() ? "Token introuvable" : token.error;
       PostMessageW(state->hwnd, WM_APP_BILLING_DONE, 0,
                    reinterpret_cast<LPARAM>(new BillingSnapshot(std::move(snap))));
-      // also post token status via shared state fields carefully - set before post
       state->tokenOk = false;
       state->tokenSource = token.source;
       return;
@@ -168,10 +183,13 @@ LRESULT CALLBACK AppWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         DestroyWindow(hwnd);
         return 0;
       }
+      if (HitTestMinimizeButton(ww, pt.x, pt.y)) {
+        ShowWindow(hwnd, SW_MINIMIZE);
+        return 0;
+      }
       int tab = HitTestTab(ww, pt.x, pt.y);
       if (tab >= 0) {
         state->viewMode = static_cast<ViewMode>(tab);
-        // Auto-expand when browsing model lists
         if (tab != 0 && !state->expanded) {
           state->expanded = true;
           PositionTopRight(hwnd, kExpandedW, kExpandedH);
@@ -185,8 +203,13 @@ LRESULT CALLBACK AppWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
       RECT rc{};
       GetClientRect(hwnd, &rc);
-      if (HitTestCloseButton(rc.right - rc.left, pt.x, pt.y)) {
+      const int ww = rc.right - rc.left;
+      if (HitTestCloseButton(ww, pt.x, pt.y)) {
         DestroyWindow(hwnd);
+        return 0;
+      }
+      if (HitTestMinimizeButton(ww, pt.x, pt.y)) {
+        ShowWindow(hwnd, SW_MINIMIZE);
         return 0;
       }
       state->expanded = !state->expanded;
@@ -205,18 +228,41 @@ LRESULT CALLBACK AppWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       RECT rc{};
       GetClientRect(hwnd, &rc);
       const int ww = rc.right - rc.left;
-      if (HitTestCloseButton(ww, pt.x, pt.y) || HitTestTab(ww, pt.x, pt.y) >= 0) {
+
+      if (HitTestCloseButton(ww, pt.x, pt.y) || HitTestMinimizeButton(ww, pt.x, pt.y) || HitTestTab(ww, pt.x, pt.y) >= 0) {
         return HTCLIENT;
       }
-      LRESULT hit = DefWindowProcW(hwnd, msg, wParam, lParam);
-      if (hit == HTCLIENT) return HTCAPTION;
-      return hit;
+
+      if (state->useClassicFrame) {
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+      }
+
+      const int border = 8;
+      bool left = pt.x < border;
+      bool right = pt.x >= ww - border;
+      bool top = pt.y < border;
+      bool bottom = pt.y >= (rc.bottom - rc.top) - border;
+
+      if (left && top) return HTTOPLEFT;
+      if (right && top) return HTTOPRIGHT;
+      if (left && bottom) return HTBOTTOMLEFT;
+      if (right && bottom) return HTBOTTOMRIGHT;
+      if (top) return HTTOP;
+      if (bottom) return HTBOTTOM;
+      if (left) return HTLEFT;
+      if (right) return HTRIGHT;
+
+      return HTCAPTION;
     }
     case WM_TRAYICON:
       if (lParam == WM_RBUTTONUP) ShowTrayMenu(hwnd);
       if (lParam == WM_LBUTTONUP) {
-        if (IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_HIDE);
-        else {
+        if (IsIconic(hwnd)) {
+          ShowWindow(hwnd, SW_RESTORE);
+          SetForegroundWindow(hwnd);
+        } else if (IsWindowVisible(hwnd)) {
+          ShowWindow(hwnd, SW_MINIMIZE);
+        } else {
           ShowWindow(hwnd, SW_SHOW);
           SetForegroundWindow(hwnd);
         }
@@ -225,12 +271,31 @@ LRESULT CALLBACK AppWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_COMMAND:
       switch (LOWORD(wParam)) {
         case ID_TRAY_SHOW:
-          if (IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_HIDE);
+          if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+          else if (IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_MINIMIZE);
           else ShowWindow(hwnd, SW_SHOW);
+          SetForegroundWindow(hwnd);
           break;
         case ID_TRAY_REFRESH:
           RefreshBillingAsync(state);
           break;
+        case ID_TRAY_ALWAYS_TOP:
+          state->alwaysOnTop = !state->alwaysOnTop;
+          PositionTopRight(hwnd, state->expanded ? kExpandedW : kCompactW,
+                           state->expanded ? kExpandedH : kCompactH);
+          break;
+        case ID_TRAY_CLASSIC: {
+          state->useClassicFrame = !state->useClassicFrame;
+          LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+          if (state->useClassicFrame) {
+            style = WS_OVERLAPPEDWINDOW;
+          } else {
+            style = WS_POPUP;
+          }
+          SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+          SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+          break;
+        }
         case ID_TRAY_QUIT:
           DestroyWindow(hwnd);
           break;

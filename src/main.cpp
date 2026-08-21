@@ -25,8 +25,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
   wc.hIconSm = appIcon;
   RegisterClassExW(&wc);
 
+  // Use WS_EX_APPWINDOW so the window shows in the taskbar; do not force TOPMOST here.
   HWND hwnd = CreateWindowExW(
-      WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+      WS_EX_APPWINDOW | WS_EX_LAYERED,
       cls,
       L"Cursor Token Monitor",
       WS_POPUP,
