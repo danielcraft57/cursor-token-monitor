@@ -1,0 +1,50 @@
+#include "app_window.hpp"
+#include "resource.h"
+#include <windows.h>
+#include <gdiplus.h>
+
+int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
+  Gdiplus::GdiplusStartupInput gdiplusStartupInput;
+  ULONG_PTR gdiplusToken = 0;
+  Gdiplus::GdiplusStartup(&gdiplusToken, &gdiplusStartupInput, nullptr);
+
+  AppState state;
+  HICON appIcon = LoadIconW(hInstance, MAKEINTRESOURCEW(IDI_APPICON));
+  if (!appIcon) appIcon = LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
+
+  const wchar_t* cls = L"CursorTokenMonitorWidget";
+  WNDCLASSEXW wc{};
+  wc.cbSize = sizeof(wc);
+  wc.style = CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW;
+  wc.lpfnWndProc = AppWndProc;
+  wc.hInstance = hInstance;
+  wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)); // IDC_ARROW
+  wc.hbrBackground = nullptr;
+  wc.lpszClassName = cls;
+  wc.hIcon = appIcon;
+  wc.hIconSm = appIcon;
+  RegisterClassExW(&wc);
+
+  HWND hwnd = CreateWindowExW(
+      WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+      cls,
+      L"Cursor Token Monitor",
+      WS_POPUP,
+      0, 0, 340, 230,
+      nullptr, nullptr, hInstance, &state);
+
+  // Soft opacity / per-pixel friendly layered window
+  SetLayeredWindowAttributes(hwnd, 0, 245, LWA_ALPHA);
+
+  ShowWindow(hwnd, nCmdShow);
+  UpdateWindow(hwnd);
+
+  MSG msg;
+  while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    TranslateMessage(&msg);
+    DispatchMessageW(&msg);
+  }
+
+  Gdiplus::GdiplusShutdown(gdiplusToken);
+  return (int)msg.wParam;
+}

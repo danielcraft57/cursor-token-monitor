@@ -1,0 +1,44 @@
+# Build
+build/
+out/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+compile_commands.json
+
+# Vendor archives
+third_party/*.zip
+*.zip
+
+# Ancien stack web (ne plus utiliser)
+node_modules/
+dist/
+dist-electron/
+package-lock.json
+
+# IDE
+.vs/
+.vscode/
+.idea/
+*.user
+
+# Logs / probes
+*.log
+probe_*.json
+tools_probe.cpp
+
+
+# Ancien stack web (ne plus utiliser)
+node_modules/
+dist/
+dist-electron/
+package-lock.json
+
+# IDE
+.vs/
+.vscode/
+.idea/
+*.user
+
+# Logs
+*.log
