@@ -23,6 +23,11 @@ add_executable(cursor-token-monitor WIN32
   src/app_window.cpp
   src/token.cpp
   src/billing.cpp
+  src/billing_daily.cpp
+  src/history.cpp
+  src/settings.cpp
+  src/notify_win10.cpp
+  src/stats.cpp
   src/paint.cpp
   src/app.rc
 )
@@ -35,6 +40,8 @@ target_include_directories(cursor-token-monitor PRIVATE
 target_link_libraries(cursor-token-monitor PRIVATE
   sqlite3_amalg
   winhttp
+  crypt32
+  bcrypt
   gdiplus
   gdi32
   user32
@@ -42,7 +49,10 @@ target_link_libraries(cursor-token-monitor PRIVATE
   ole32
   comctl32
   dwmapi
+  comdlg32
   uuid
+  propsys
+  shlwapi
 )
 
 if(MINGW)
@@ -57,6 +67,7 @@ add_executable(ctm_tests
   tests/test_billing.cpp
   src/token.cpp
   src/billing.cpp
+  src/billing_daily.cpp
 )
 target_include_directories(ctm_tests PRIVATE
   src
@@ -65,5 +76,7 @@ target_include_directories(ctm_tests PRIVATE
 target_link_libraries(ctm_tests PRIVATE
   sqlite3_amalg
   winhttp
+  crypt32
+  bcrypt
 )
 add_test(NAME ctm_tests COMMAND ctm_tests)

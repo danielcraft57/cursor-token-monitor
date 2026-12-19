@@ -1,5 +1,6 @@
 #pragma once
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 struct ModelUsage {
@@ -12,8 +13,7 @@ struct ModelUsage {
 
 enum class ViewMode {
   Overview = 0,
-  CursorModels = 1,
-  OtherModels = 2,
+  Statistics = 1,
 };
 
 struct BillingSnapshot {
@@ -28,6 +28,9 @@ struct BillingSnapshot {
   double maxPremiumUsage = -1;
   double basicUsage = -1;
   double usagePercent = -1;
+  // Partie incluse (0-100) et depassement au-dela du forfait
+  double includedQuotaPercent = -1;
+  double additionalPercent = -1;
   double remaining = -1;
   double totalTokens = -1;
   std::string billingCycleStart;
@@ -36,16 +39,44 @@ struct BillingSnapshot {
   std::string displayMessage;
   std::string topModel;
   double topModelTokens = -1;
-  std::vector<ModelUsage> models;       // all, sorted by tokens desc
+  std::vector<ModelUsage> models; // all, sorted by tokens desc
   std::vector<ModelUsage> cursorModels;
   std::vector<ModelUsage> otherModels;
   bool alertTriggered = false;
   int alertThreshold = 80;
+  // Free / Plus : un seul plafond (pas de jauge API distincte cote Cursor)
+  bool singleUsagePool = false;
+  std::vector<double> hourlyTokenBuckets;
+  std::vector<double> minuteTokenBuckets;
   std::string error;
 };
 
-BillingSnapshot FetchBillingSnapshot(const std::string& token, int alertThreshold = 80);
-BillingSnapshot ParsePeriodUsageJson(const std::string& periodJson, int alertThreshold = 80);
+struct DailyModelUsage {
+  std::string name;
+  int tier = 0;
+  double tokens = 0;
+  double costCents = 0;
+};
+
+struct DailyUsageDay {
+  std::string date; // YYYY-MM-DD
+  double totalTokens = 0;
+  double totalCents = 0;
+  std::string topModel;
+  std::vector<DailyModelUsage> models;
+};
+
+BillingSnapshot FetchBillingSnapshot(const std::string& token,
+                                     int alertThreshold = 80,
+                                     const std::string& membershipHint = {});
+std::vector<DailyUsageDay> FetchDailyUsageHistory(const std::string& token, int days = 14);
+// Buckets de consommation (tokens) sur une fenetre glissante — bucketMinutes doit diviser windowMinutes.
+std::vector<double> FetchTokenTimeBuckets(const std::string& token, int windowMinutes, int bucketMinutes);
+void MergeBillingItemsPage(const std::string& jsonBody,
+                           std::unordered_map<std::string, DailyUsageDay>& daysByDate);
+BillingSnapshot ParsePeriodUsageJson(const std::string& periodJson,
+                                     int alertThreshold = 80,
+                                     const std::string& planName = {});
 void MergeAggregatedModels(BillingSnapshot& snap, const std::string& aggregatedJson);
 BillingSnapshot ParseBillingFromJson(const std::string& usageJson,
                                      const std::string& summaryJson,

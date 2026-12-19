@@ -7,12 +7,11 @@
 #include <cstdio>
 #include <ctime>
 #include <sstream>
+#include <cmath>
 
 using json = nlohmann::json;
 
-namespace {
-
-std::wstring Utf8ToWide(const std::string& s) {
+static std::wstring Utf8ToWide(const std::string& s) {
   if (s.empty()) return {};
   int size = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
   std::wstring out(size, L'\0');
@@ -20,7 +19,7 @@ std::wstring Utf8ToWide(const std::string& s) {
   return out;
 }
 
-std::string NowIso() {
+static std::string NowIso() {
   auto now = std::chrono::system_clock::now();
   std::time_t t = std::chrono::system_clock::to_time_t(now);
   std::tm tm{};
@@ -35,7 +34,7 @@ std::string NowIso() {
   return buf;
 }
 
-bool HttpRequest(const std::wstring& host,
+static bool HttpRequest(const std::wstring& host,
                  const std::wstring& path,
                  const std::wstring& method,
                  const std::wstring& extraHeaders,
@@ -97,7 +96,7 @@ bool HttpRequest(const std::wstring& host,
   return ok == TRUE;
 }
 
-double NumOrNeg(const json& j, const char* key) {
+static double NumOrNeg(const json& j, const char* key) {
   if (!j.contains(key) || j[key].is_null()) return -1;
   if (j[key].is_number()) return j[key].get<double>();
   if (j[key].is_string()) {
@@ -110,7 +109,7 @@ double NumOrNeg(const json& j, const char* key) {
   return -1;
 }
 
-std::string StrOrEmpty(const json& j, const char* key) {
+static std::string StrOrEmpty(const json& j, const char* key) {
   if (!j.contains(key) || j[key].is_null()) return {};
   if (j[key].is_string()) return j[key].get<std::string>();
   if (j[key].is_number()) return std::to_string(j[key].get<long long>());
@@ -133,10 +132,68 @@ std::string MsEpochToDate(const std::string& ms) {
   }
 }
 
+std::string LowerPlan(std::string plan) {
+  for (char& c : plan)
+    if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+  return plan;
+}
+
+bool IsFreePlan(const std::string& planLower) {
+  if (planLower.empty()) return false;
+  if (planLower == "free" || planLower == "hobby") return true;
+  return planLower.find("free") != std::string::npos;
+}
+
+bool IsPlusPlan(const std::string& planLower) {
+  if (planLower.empty()) return false;
+  if (planLower == "plus") return true;
+  if (planLower.find("pro+") != std::string::npos || planLower.find("pro_plus") != std::string::npos)
+    return false;
+  return planLower.find("plus") != std::string::npos;
+}
+
+bool IsSingleUsagePoolPlan(const std::string& planLower) {
+  return IsFreePlan(planLower) || IsPlusPlan(planLower);
+}
+
+bool QuotaLooksUnified(const BillingSnapshot& snap) {
+  if (snap.apiPercentUsed != 0) return false;
+  if (snap.autoPercentUsed < 0 || snap.totalPercentUsed < 0) return false;
+  if (snap.totalPercentUsed <= snap.autoPercentUsed * 0.6) return true;
+  return std::abs(snap.totalPercentUsed - snap.autoPercentUsed) <= 2.5;
+}
+
 void FinalizePercents(BillingSnapshot& snap) {
-  // Affichage principal = Cursor Models (auto), comme le dashboard billing
-  if (snap.autoPercentUsed >= 0) {
+  const std::string plan = LowerPlan(snap.planName);
+  snap.singleUsagePool =
+      IsSingleUsagePoolPlan(plan) || (plan.empty() && QuotaLooksUnified(snap));
+
+  if (snap.singleUsagePool) {
+    const bool freeStyle = IsFreePlan(plan) || snap.alertThreshold >= 90 ||
+                           (snap.autoPercentUsed >= 0 && snap.totalPercentUsed >= 0 &&
+                            snap.totalPercentUsed <= snap.autoPercentUsed * 0.6);
+    if (freeStyle) {
+      if (snap.autoPercentUsed >= 0 && snap.apiPercentUsed >= 0) {
+        snap.usagePercent = (snap.autoPercentUsed + snap.apiPercentUsed) / 2.0;
+        snap.usagePercent *= 2.0;
+      } else if (snap.autoPercentUsed >= 0) {
+        snap.usagePercent = snap.autoPercentUsed;
+      } else if (snap.totalPercentUsed >= 0) {
+        snap.usagePercent = snap.totalPercentUsed * 2.0;
+      }
+    } else {
+      if (snap.totalPercentUsed >= 0)
+        snap.usagePercent = snap.totalPercentUsed;
+      else if (snap.autoPercentUsed >= 0)
+        snap.usagePercent = snap.autoPercentUsed;
+    }
+  } else if (snap.autoPercentUsed >= 0 && snap.apiPercentUsed >= 0) {
+    snap.usagePercent = (snap.autoPercentUsed + snap.apiPercentUsed) / 2.0;
+    if (snap.alertThreshold >= 90) snap.usagePercent *= 2.0;
+  } else if (snap.autoPercentUsed >= 0) {
     snap.usagePercent = snap.autoPercentUsed;
+  } else if (snap.apiPercentUsed >= 0) {
+    snap.usagePercent = snap.apiPercentUsed;
   } else if (snap.totalPercentUsed >= 0) {
     snap.usagePercent = snap.totalPercentUsed;
   }
@@ -149,17 +206,19 @@ void FinalizePercents(BillingSnapshot& snap) {
   }
 
   if (snap.usagePercent >= 0) {
-    if (snap.usagePercent > 100.0) snap.usagePercent = 100.0;
+    if (snap.usagePercent > 125.0) snap.usagePercent = 125.0;
+    snap.includedQuotaPercent = snap.usagePercent > 100.0 ? 100.0 : snap.usagePercent;
+    snap.additionalPercent = snap.usagePercent > 100.0 ? snap.usagePercent - 100.0 : 0.0;
     snap.alertTriggered = snap.usagePercent >= snap.alertThreshold;
   }
 }
 
-} // namespace
-
-BillingSnapshot ParsePeriodUsageJson(const std::string& periodJson, int alertThreshold) {
+BillingSnapshot ParsePeriodUsageJson(const std::string& periodJson, int alertThreshold,
+                                     const std::string& planName) {
   BillingSnapshot snap;
   snap.fetchedAt = NowIso();
   snap.alertThreshold = alertThreshold;
+  if (!planName.empty()) snap.planName = planName;
   if (periodJson.empty()) {
     snap.error = "Reponse period usage vide";
     return snap;
@@ -192,13 +251,12 @@ BillingSnapshot ParsePeriodUsageJson(const std::string& periodJson, int alertThr
   return snap;
 }
 
-namespace {
-std::string PrettyModelName(const std::string& raw) {
+static std::string PrettyModelName(const std::string& raw) {
   if (raw == "default") return "auto";
   return raw;
 }
 
-bool IsCursorTierModel(const std::string& name, int tier) {
+static bool IsCursorTierModel(const std::string& name, int tier) {
   if (tier == 2) return true;
   if (tier == 1) return false;
   // heuristics fallback
@@ -210,7 +268,7 @@ bool IsCursorTierModel(const std::string& name, int tier) {
   return false;
 }
 
-double TokenFieldsSum(const json& row) {
+static double TokenFieldsSum(const json& row) {
   double in = NumOrNeg(row, "inputTokens");
   double out = NumOrNeg(row, "outputTokens");
   double cw = NumOrNeg(row, "cacheWriteTokens");
@@ -222,7 +280,6 @@ double TokenFieldsSum(const json& row) {
   if (cr > 0) total += cr;
   return total;
 }
-} // namespace
 
 void MergeAggregatedModels(BillingSnapshot& snap, const std::string& aggregatedJson) {
   if (aggregatedJson.empty()) return;
@@ -235,6 +292,8 @@ void MergeAggregatedModels(BillingSnapshot& snap, const std::string& aggregatedJ
     snap.otherModels.clear();
 
     double grand = 0;
+    double totalCursorCost = 0;
+    double totalOtherCost = 0;
     for (const auto& row : root["aggregations"]) {
       if (!row.is_object()) continue;
       ModelUsage m;
@@ -247,7 +306,19 @@ void MergeAggregatedModels(BillingSnapshot& snap, const std::string& aggregatedJ
       if (m.tier < 0) m.tier = 0;
       if (m.tokens <= 0 && m.costCents <= 0) continue;
       grand += m.tokens;
+      if (IsCursorTierModel(m.name, m.tier))
+        totalCursorCost += m.costCents;
+      else
+        totalOtherCost += m.costCents;
       snap.models.push_back(m);
+    }
+
+    if (snap.singleUsagePool && snap.usagePercent >= 0) {
+      const double totalCost = totalCursorCost + totalOtherCost;
+      if (totalCost > 0) {
+        snap.autoPercentUsed = snap.usagePercent * (totalCursorCost / totalCost);
+        snap.apiPercentUsed = snap.usagePercent * (totalOtherCost / totalCost);
+      }
     }
 
     snap.totalTokens = grand > 0 ? grand : NumOrNeg(root, "totalInputTokens");
@@ -358,7 +429,9 @@ BillingSnapshot ParseBillingFromJson(const std::string& usageJson,
 
   if (snap.premiumUsage >= 0 && snap.maxPremiumUsage > 0) {
     snap.usagePercent = (snap.premiumUsage / snap.maxPremiumUsage) * 100.0;
-    if (snap.usagePercent > 100.0) snap.usagePercent = 100.0;
+    if (snap.usagePercent > 125.0) snap.usagePercent = 125.0;
+    snap.includedQuotaPercent = snap.usagePercent > 100.0 ? 100.0 : snap.usagePercent;
+    snap.additionalPercent = snap.usagePercent > 100.0 ? snap.usagePercent - 100.0 : 0.0;
     snap.remaining = snap.maxPremiumUsage - snap.premiumUsage;
     if (snap.remaining < 0) snap.remaining = 0;
     snap.alertTriggered = snap.usagePercent >= alertThreshold;
@@ -370,7 +443,8 @@ BillingSnapshot ParseBillingFromJson(const std::string& usageJson,
   return snap;
 }
 
-BillingSnapshot FetchBillingSnapshot(const std::string& token, int alertThreshold) {
+BillingSnapshot FetchBillingSnapshot(const std::string& token, int alertThreshold,
+                                     const std::string& membershipHint) {
   BillingSnapshot empty;
   empty.fetchedAt = NowIso();
   empty.alertThreshold = alertThreshold;
@@ -379,7 +453,8 @@ BillingSnapshot FetchBillingSnapshot(const std::string& token, int alertThreshol
     return empty;
   }
 
-  std::wstring authHeader = L"Authorization: Bearer " + Utf8ToWide(token) + L"\r\n";
+  std::wstring authHeader = L"Authorization: Bearer " + Utf8ToWide(token) +
+                            L"\r\nConnect-Protocol-Version: 1\r\n";
 
   std::string periodBody;
   DWORD status = 0;
@@ -394,7 +469,8 @@ BillingSnapshot FetchBillingSnapshot(const std::string& token, int alertThreshol
       status);
 
   if (ok && status == 200 && !periodBody.empty()) {
-    auto snap = ParsePeriodUsageJson(periodBody, alertThreshold);
+    auto snap = ParsePeriodUsageJson(periodBody, alertThreshold, membershipHint);
+    if (!membershipHint.empty() && snap.planName.empty()) snap.planName = membershipHint;
 
     std::string aggBody;
     DWORD aggStatus = 0;

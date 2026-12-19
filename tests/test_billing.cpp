@@ -1,6 +1,7 @@
 #include "billing.hpp"
 #include <cstdio>
 #include <string>
+#include <unordered_map>
 
 static int gFails = 0;
 
@@ -27,7 +28,65 @@ int run_billing_tests() {
   auto snap = ParsePeriodUsageJson(period, 80);
   EXPECT_NEAR(snap.autoPercentUsed, 18.4, 0.01);
   EXPECT_NEAR(snap.apiPercentUsed, 2.4, 0.01);
-  EXPECT_NEAR(snap.usagePercent, 18.4, 0.01);
+  // Pro : moyenne Cursor/Autres
+  EXPECT_NEAR(snap.usagePercent, 10.4, 0.01);
+
+  // Free : meme donnees, echelle x2 (plafond moyen 50% → 100%)
+  auto snapFree = ParsePeriodUsageJson(period, 90);
+  EXPECT_NEAR(snapFree.usagePercent, 20.8, 0.01);
+
+  // Free typique : seul Cursor avance → globale = auto (via moyenne * 2)
+  const char* periodFree = R"({
+    "billingCycleStart": "1787148933000",
+    "billingCycleEnd": "1789827333000",
+    "planUsage": {
+      "autoPercentUsed": 80.0,
+      "apiPercentUsed": 0.0,
+      "totalPercentUsed": 40.0
+    }
+  })";
+  auto freeOnlyCursor = ParsePeriodUsageJson(periodFree, 90);
+  EXPECT_NEAR(freeOnlyCursor.usagePercent, 80.0, 0.01);
+  EXPECT_TRUE(!freeOnlyCursor.alertTriggered); // seuil Free = 90
+  auto freeExhausted = ParsePeriodUsageJson(R"({
+    "planUsage": { "autoPercentUsed": 100.0, "apiPercentUsed": 0.0 }
+  })", 90);
+  EXPECT_NEAR(freeExhausted.usagePercent, 100.0, 0.01);
+  EXPECT_TRUE(freeExhausted.alertTriggered);
+
+  auto plusOver = ParsePeriodUsageJson(R"({
+    "planUsage": {
+      "autoPercentUsed": 100.0,
+      "apiPercentUsed": 0.0,
+      "totalPercentUsed": 104.2
+    }
+  })", 80, "plus");
+  EXPECT_NEAR(plusOver.usagePercent, 104.2, 0.01);
+  EXPECT_NEAR(plusOver.includedQuotaPercent, 100.0, 0.01);
+  EXPECT_NEAR(plusOver.additionalPercent, 4.2, 0.01);
+
+  const char* periodPlus = R"({
+    "planUsage": {
+      "autoPercentUsed": 7.3,
+      "apiPercentUsed": 0.0,
+      "totalPercentUsed": 7.0
+    }
+  })";
+  auto snapPlus = ParsePeriodUsageJson(periodPlus, 80, "plus");
+  EXPECT_TRUE(snapPlus.singleUsagePool);
+  EXPECT_NEAR(snapPlus.usagePercent, 7.0, 0.01);
+  EXPECT_NEAR(snapPlus.autoPercentUsed, 7.3, 0.01);
+
+  const char* aggPlus = R"({
+    "aggregations":[
+      {"modelIntent":"default","inputTokens":"1000","outputTokens":"100","totalCents":70,"tier":2},
+      {"modelIntent":"gpt-5-mini","inputTokens":"500","outputTokens":"50","totalCents":30,"tier":1}
+    ]
+  })";
+  MergeAggregatedModels(snapPlus, aggPlus);
+  EXPECT_NEAR(snapPlus.usagePercent, 7.0, 0.01);
+  EXPECT_NEAR(snapPlus.autoPercentUsed, 4.9, 0.15);
+  EXPECT_NEAR(snapPlus.apiPercentUsed, 2.1, 0.15);
 
   const char* agg = R"({
     "aggregations":[
@@ -53,6 +112,19 @@ int run_billing_tests() {
 
   auto alert = ParsePeriodUsageJson(period, 10);
   EXPECT_TRUE(alert.alertTriggered);
+
+  const char* billingItems = R"({
+    "data":[{
+      "eventTime":"2026-12-19T10:00:00.000Z",
+      "totalTokens":"12000",
+      "displayExtras":{"model":"composer-2.5"},
+      "usage":{"prompt-text-tokens":"100","completion-text-tokens":"50"}
+    }]
+  })";
+  std::unordered_map<std::string, DailyUsageDay> byDay;
+  MergeBillingItemsPage(billingItems, byDay);
+  EXPECT_TRUE(byDay.count("2026-12-19") > 0);
+  EXPECT_TRUE(byDay["2026-12-19"].totalTokens >= 12000);
 
   std::printf("billing tests: %s\n", gFails ? "FAILED" : "ok");
   return gFails;

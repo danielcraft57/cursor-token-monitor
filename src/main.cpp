@@ -1,9 +1,12 @@
 #include "app_window.hpp"
+#include "notify_win10.hpp"
 #include "resource.h"
 #include <windows.h>
 #include <gdiplus.h>
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
+  InitWin10Notifications();
+
   Gdiplus::GdiplusStartupInput gdiplusStartupInput;
   ULONG_PTR gdiplusToken = 0;
   Gdiplus::GdiplusStartup(&gdiplusToken, &gdiplusStartupInput, nullptr);
