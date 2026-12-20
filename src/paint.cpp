@@ -1,15 +1,20 @@
 #include "app_window.hpp"
 #include "history.hpp"
 #include "stats.hpp"
+#include "tokens_format.hpp"
 #include <gdiplus.h>
 #include <string>
 #include <cstdio>
 #include <algorithm>
+#include <cmath>
 #include <ctime>
 
 using namespace Gdiplus;
 
 namespace {
+
+// Ligne « Additionnel » sous l'anneau : code conserve, UI masquee pour l'instant.
+constexpr bool kShowAdditionalQuotaRow = false;
 
 wchar_t* FormatPct(double v, wchar_t* buf, size_t n) {
   if (v < 0) {
@@ -20,18 +25,21 @@ wchar_t* FormatPct(double v, wchar_t* buf, size_t n) {
   return buf;
 }
 
-void FormatTokens(double tokens, wchar_t* buf, size_t n) {
-  if (tokens < 0) {
+void FormatQuotaRingPct(double v, wchar_t* buf, size_t n) {
+  if (v < 0) {
     wcsncpy_s(buf, n, L"-", _TRUNCATE);
     return;
   }
-  if (tokens >= 1000000.0) {
-    swprintf_s(buf, n, L"%.1f M", tokens / 1000000.0);
-  } else if (tokens >= 1000.0) {
-    swprintf_s(buf, n, L"%.1f k", tokens / 1000.0);
-  } else {
-    swprintf_s(buf, n, L"%.0f", tokens);
+  if (v > 100.0) {
+    swprintf_s(buf, n, L"%.1f%%", v);
+    return;
   }
+  const double t1 = std::round(v * 10.0) / 10.0;
+  const double t2 = std::round(v * 100.0) / 100.0;
+  if (std::fabs(v - t1) > 0.0005)
+    swprintf_s(buf, n, L"%.2f%%", t2);
+  else
+    swprintf_s(buf, n, L"%.1f%%", t1);
 }
 
 Color UsageColorLevel(int level) {
@@ -61,7 +69,7 @@ void DrawRoundRect(Graphics& g, const RectF& r, REAL radius, const Color& fill, 
 }
 
 void DrawRing(Graphics& g, REAL cx, REAL cy, REAL radius, REAL thickness, double percent, bool /*alert*/,
-              int /*warnFrom*/ = 80) {
+              int /*warnFrom*/ = 80, double totalTokens = -1, double centerPercent = -1) {
   RectF box(cx - radius, cy - radius, radius * 2, radius * 2);
   Pen bg(Color(40, 255, 255, 255), thickness);
   bg.SetStartCap(LineCapRound);
@@ -93,17 +101,32 @@ void DrawRing(Graphics& g, REAL cx, REAL cy, REAL radius, REAL thickness, double
   }
 
   wchar_t pct[32];
-  if (percent < 0) wcsncpy_s(pct, L"-", _TRUNCATE);
-  else if (percent > 100.0) swprintf_s(pct, L"%.1f%%", percent);
-  else swprintf_s(pct, L"%.0f%%", percent);
+  const double shown = centerPercent >= 0 ? centerPercent : percent;
+  FormatQuotaRingPct(shown, pct, 32);
+
   FontFamily ff(L"Segoe UI");
-  Font font(&ff, radius * 0.42f, FontStyleBold, UnitPixel);
-  SolidBrush text(Color(255, 248, 250, 252));
+  const REAL pctSize = std::max(14.0f, radius * (totalTokens > 0 ? 0.34f : 0.42f));
+  const REAL tokSize = std::max(10.5f, radius * 0.19f);
+  Font pctFont(&ff, pctSize, FontStyleBold, UnitPixel);
+  Font tokFont(&ff, tokSize, FontStyleRegular, UnitPixel);
+  SolidBrush white(Color(255, 248, 250, 252));
+  SolidBrush mutedTok(Color(255, 176, 190, 203));
+
   StringFormat fmt;
   fmt.SetAlignment(StringAlignmentCenter);
-  fmt.SetLineAlignment(StringAlignmentCenter);
-  RectF textBox(cx - radius, cy - radius, radius * 2, radius * 2);
-  g.DrawString(pct, -1, &font, textBox, &fmt, &text);
+  if (totalTokens > 0) {
+    fmt.SetLineAlignment(StringAlignmentCenter);
+    const REAL lineH = std::max(12.0f, radius * 0.24f);
+    g.DrawString(pct, -1, &pctFont, RectF(cx - radius, cy - lineH - 4, radius * 2, lineH * 2), &fmt,
+                 &white);
+    wchar_t tokLine[40];
+    FormatTokCompact(totalTokens, tokLine, 40);
+    g.DrawString(tokLine, -1, &tokFont, RectF(cx - radius, cy + 4, radius * 2, lineH * 2), &fmt,
+                 &mutedTok);
+  } else {
+    fmt.SetLineAlignment(StringAlignmentCenter);
+    g.DrawString(pct, -1, &pctFont, RectF(cx - radius, cy - radius, radius * 2, radius * 2), &fmt, &white);
+  }
 }
 
 void DrawMinimizeButton(Graphics& g, int windowW) {
@@ -198,16 +221,14 @@ static void FormatHoverValueLine(const ChartHoverPoint& hp, wchar_t* buf, size_t
     swprintf_s(buf, n, L"%.0f %% du quota", hp.value);
     return;
   }
-  if (hp.value >= 1000000.0) swprintf_s(buf, n, L"%.1f M tokens", hp.value / 1000000.0);
-  else if (hp.value >= 1000.0) swprintf_s(buf, n, L"%.0f k tokens", hp.value / 1000.0);
-  else swprintf_s(buf, n, L"%.0f tokens", hp.value);
+  FormatTokCompact(hp.value, buf, n);
 }
 
 static void FormatHoverMetric(bool asPercent, double v, wchar_t* buf, size_t n) {
-  if (asPercent) swprintf_s(buf, n, L"%.0f %%", v);
-  else if (v >= 1000000.0) swprintf_s(buf, n, L"%.1f M", v / 1000000.0);
-  else if (v >= 1000.0) swprintf_s(buf, n, L"%.0f k", v / 1000.0);
-  else swprintf_s(buf, n, L"%.0f", v);
+  if (asPercent)
+    swprintf_s(buf, n, L"%.0f %%", v);
+  else
+    FormatTokCompact(v, buf, n);
 }
 
 static Color ColorFromArgb(UINT32 argb) {
@@ -237,39 +258,58 @@ static void FormatAxisValue(double v, bool asPercent, wchar_t* buf, size_t n) {
     else swprintf_s(buf, n, L"%.1f%%", v);
     return;
   }
-  if (v >= 1000000.0) swprintf_s(buf, n, L"%.1f M", v / 1000000.0);
-  else if (v >= 1000.0) swprintf_s(buf, n, L"%.0f k", v / 1000.0);
-  else swprintf_s(buf, n, L"%.0f", v);
+  FormatTokAxisTick(v, buf, n);
 }
 
 // Serie temps reel : pas d'abscisse selon l'inactivite recente (revient a 1 min des qu'il y a de l'activite)
-struct AdaptiveRealtime {
+struct AdaptiveBucketSeries {
   std::vector<double> values;
   int bucketMinutes = 1;
   int windowMinutes = 30;
 };
 
-static AdaptiveRealtime BuildAdaptiveRealtime(const std::vector<double>& perMinute) {
-  AdaptiveRealtime out;
-  if (perMinute.empty()) {
-    out.values.assign(30, 0);
-    return out;
-  }
-
+static int CountIdleMinuteTail(const std::vector<double>& perMinute) {
   int idleTail = 0;
   for (int i = (int)perMinute.size() - 1; i >= 0; --i) {
     if (perMinute[i] > 0) break;
     ++idleTail;
   }
+  return idleTail;
+}
 
+static void AggregateMinuteWindow(const std::vector<double>& perMinute, int keepMinutes, int stepMinutes,
+                                  AdaptiveBucketSeries& out) {
+  out.bucketMinutes = stepMinutes;
+  out.windowMinutes = keepMinutes;
+  if (keepMinutes < stepMinutes) keepMinutes = stepMinutes;
+  keepMinutes = (keepMinutes / stepMinutes) * stepMinutes;
+  const int nOut = keepMinutes / stepMinutes;
+  out.values.assign(nOut, 0);
+  if (perMinute.empty()) return;
+
+  int keep = std::min(keepMinutes, (int)perMinute.size());
+  keep = (keep / stepMinutes) * stepMinutes;
+  if (keep < stepMinutes) keep = stepMinutes;
+  const int start = (int)perMinute.size() - keep;
+  out.windowMinutes = keep;
+  for (int i = 0; i < keep; ++i)
+    out.values[i / stepMinutes] += perMinute[start + i];
+}
+
+static AdaptiveBucketSeries BuildAdaptiveRealtime(const std::vector<double>& perMinute) {
+  AdaptiveBucketSeries out;
+  if (perMinute.empty()) {
+    out.values.assign(30, 0);
+    return out;
+  }
+
+  const int idleTail = CountIdleMinuteTail(perMinute);
   int step = 1;
-  int keep = 30; // minutes de fenetre a partir de la fin
+  int keep = 30;
   if (idleTail <= 3) {
-    // Activite recente (ou en cours) : resolution 1 min
     step = 1;
     keep = 30;
   } else if (idleTail <= 12) {
-    // Calme depuis quelques minutes : pas de 5 min sur 1 h
     step = 5;
     keep = 60;
   } else if (idleTail <= 40) {
@@ -280,17 +320,55 @@ static AdaptiveRealtime BuildAdaptiveRealtime(const std::vector<double>& perMinu
     keep = 180;
   }
 
-  if (keep > (int)perMinute.size()) keep = (int)perMinute.size();
-  if (keep < step) keep = step;
-  keep = (keep / step) * step; // multiple du pas
+  AggregateMinuteWindow(perMinute, keep, step, out);
+  return out;
+}
 
-  const int start = (int)perMinute.size() - keep;
-  const int nOut = keep / step;
-  out.values.assign(nOut, 0);
+// Meme logique d'inactivite que le graphique temps reel, fenetre plus longue (12 h max).
+static AdaptiveBucketSeries BuildAdaptiveLongChart(const std::vector<double>& perMinute,
+                                                   const std::vector<double>& quarterHourBuckets) {
+  AdaptiveBucketSeries out;
+  const int idleTail = perMinute.empty() ? 999 : CountIdleMinuteTail(perMinute);
+
+  int step = 15;
+  int keep = 12 * 60;
+  if (idleTail <= 3) {
+    step = 15;
+    keep = 12 * 60;
+  } else if (idleTail <= 12) {
+    step = 15;
+    keep = 8 * 60;
+  } else if (idleTail <= 40) {
+    step = 30;
+    keep = 6 * 60;
+  } else {
+    step = 30;
+    keep = 3 * 60;
+  }
+
+  const int merge = step / 15;
+  int needBuckets = keep / 15;
+  std::vector<double> src = quarterHourBuckets;
+  if (src.empty() && !perMinute.empty()) {
+    src.assign((perMinute.size() + 14) / 15, 0.0);
+    for (size_t i = 0; i < perMinute.size(); ++i) src[i / 15] += perMinute[i];
+  }
+  if (src.empty()) {
+    out.bucketMinutes = step;
+    out.windowMinutes = keep;
+    out.values.assign(std::max(1, keep / step), 0.0);
+    return out;
+  }
+
+  if (needBuckets > (int)src.size()) needBuckets = (int)src.size();
+  if (needBuckets < merge) needBuckets = merge;
+  needBuckets = (needBuckets / merge) * merge;
+  const int start = (int)src.size() - needBuckets;
+  const int nOut = needBuckets / merge;
+  out.values.assign(nOut, 0.0);
   out.bucketMinutes = step;
-  out.windowMinutes = keep;
-  for (int i = 0; i < keep; ++i)
-    out.values[i / step] += perMinute[start + i];
+  out.windowMinutes = nOut * step;
+  for (int i = 0; i < needBuckets; ++i) out.values[i / merge] += src[start + i];
   return out;
 }
 
@@ -298,9 +376,9 @@ static void DrawLineSeriesChart(Graphics& g, REAL x, REAL y, REAL w, REAL h, con
                                 Font& tiny, SolidBrush& muted, const std::vector<std::wstring>* pointLabels,
                                 bool asPercent, AppState* state,
                                 const std::vector<std::wstring>* stamps = nullptr, bool allowGaps = false,
-                                bool hoverByColumn = false) {
+                                bool hoverByColumn = false, REAL xLabelHalfW = 14.0f) {
   auto drawable = [&](double v) { return allowGaps ? v >= 0 : true; };
-  const REAL yAxisW = 40;
+  const REAL yAxisW = 46;
   const REAL padR = 10;
   const REAL padTop = 10;
   const REAL labelBand = 16;
@@ -328,8 +406,7 @@ static void DrawLineSeriesChart(Graphics& g, REAL x, REAL y, REAL w, REAL h, con
     maxVal = std::max(maxVal, v);
   }
   if (maxVal < 0.01) maxVal = asPercent ? 1.0 : 1.0;
-  double axisMax = maxVal * 1.08;
-  if (asPercent) axisMax = 100.0;
+  double axisMax = asPercent ? 100.0 : NiceTokAxisMax(maxVal);
 
   const REAL plotX = x + yAxisW;
   const REAL plotW = std::max(20.0f, w - yAxisW - padR);
@@ -426,7 +503,7 @@ static void DrawLineSeriesChart(Graphics& g, REAL x, REAL y, REAL w, REAL h, con
         hp.stamp = (*stamps)[i];
       else if (!hp.xLabel.empty())
         hp.stamp = hp.xLabel;
-      hp.detail = asPercent ? L"Quota du cycle" : L"Tokens du jour";
+      hp.detail = asPercent ? L"Quota du cycle" : L"tok sur ce creneau";
       if (hoverByColumn) {
         hp.hitHalfWidth = colHalf;
         hp.crossY0 = plotY;
@@ -450,7 +527,9 @@ static void DrawLineSeriesChart(Graphics& g, REAL x, REAL y, REAL w, REAL h, con
       wcsncpy_s(lbl, (*pointLabels)[i].c_str(), _TRUNCATE);
     else
       swprintf_s(lbl, L"%d", i + 1);
-    g.DrawString(lbl, -1, &tiny, RectF(pts[i].X - 12, y + h - labelBand, 24, labelBand), &fmt, &muted);
+    const REAL half = std::max(12.0f, xLabelHalfW);
+    g.DrawString(lbl, -1, &tiny, RectF(pts[i].X - half, y + h - labelBand, half * 2, labelBand), &fmt,
+                 &muted);
   };
   for (int i = 0; i < n; i += step) drawX(i);
   if (n > 1 && (n - 1) % step != 0) drawX(n - 1);
@@ -463,7 +542,7 @@ static void DrawMultiLineSeriesChart(Graphics& g, REAL x, REAL y, REAL w, REAL h
                                      int colorCount, Font& tiny, SolidBrush& muted, AppState* state,
                                      bool asPercent, const std::vector<std::string>* isoDates,
                                      bool breakOnCycleReset) {
-  const REAL yAxisW = 40;
+  const REAL yAxisW = 46;
   const REAL padR = 10;
   const REAL labelBand = 16;
   const int seriesCount = (int)series.size();
@@ -500,8 +579,7 @@ static void DrawMultiLineSeriesChart(Graphics& g, REAL x, REAL y, REAL w, REAL h
     g.DrawString(L"Pas de courbe sur cette periode", -1, &tiny, RectF(x, y, w, h), &center, &muted);
     return;
   }
-  double axisMax = maxVal * 1.08;
-  if (asPercent) axisMax = 100.0;
+  double axisMax = asPercent ? 100.0 : NiceTokAxisMax(maxVal);
 
   const REAL plotX = x + yAxisW;
   const REAL plotW = std::max(20.0f, w - yAxisW - padR);
@@ -665,6 +743,32 @@ static void DrawDailyHistoryChart(Graphics& g, REAL x, REAL y, REAL w, REAL h,
                       &series.stamps, series.asPercent, true);
 }
 
+static void FormatBucketXLabel(wchar_t* lbl, size_t n, const std::tm& tm, size_t index, int bucketMinutes,
+                               int windowMinutes) {
+  const int minuteInWindow = (int)index * bucketMinutes;
+  if (windowMinutes <= 90 && bucketMinutes <= 5) {
+    swprintf_s(lbl, n, L"%d", minuteInWindow);
+    return;
+  }
+  if (windowMinutes > 4 * 60 && bucketMinutes >= 15) {
+    swprintf_s(lbl, n, L"%02dh", tm.tm_hour);
+    return;
+  }
+  if (bucketMinutes >= 60) {
+    swprintf_s(lbl, n, L"%02dh", tm.tm_hour);
+    return;
+  }
+  if (bucketMinutes >= 15) {
+    swprintf_s(lbl, n, L"%d:%02d", tm.tm_hour, tm.tm_min);
+    return;
+  }
+  if (bucketMinutes >= 5) {
+    swprintf_s(lbl, n, L"%02d:%02d", tm.tm_hour, tm.tm_min);
+    return;
+  }
+  swprintf_s(lbl, n, L"%d", minuteInWindow);
+}
+
 static void DrawBucketLineChart(Graphics& g, REAL x, REAL y, REAL w, REAL h, const std::vector<double>& buckets,
                                 int bucketMinutes, Font& tiny, SolidBrush& muted, AppState* state) {
   std::vector<std::wstring> labels(buckets.size());
@@ -676,25 +780,28 @@ static void DrawBucketLineChart(Graphics& g, REAL x, REAL y, REAL w, REAL h, con
     std::time_t t = windowStart + (std::time_t)(i * bucketMinutes * 60);
     std::tm tm{};
     localtime_s(&tm, &t);
-    wchar_t lbl[8];
+    wchar_t lbl[12];
     wchar_t stamp[40];
+    FormatBucketXLabel(lbl, 12, tm, i, bucketMinutes, windowMinutes);
     if (bucketMinutes >= 60) {
-      swprintf_s(lbl, L"%02d", tm.tm_hour);
       swprintf_s(stamp, L"%02d/%02d/%04d  %02d:00", tm.tm_mday, tm.tm_mon + 1, tm.tm_year + 1900,
                  tm.tm_hour);
-    } else if (bucketMinutes >= 15) {
-      swprintf_s(lbl, L"%02d:%02d", tm.tm_hour, tm.tm_min);
-      swprintf_s(stamp, L"%02d/%02d/%04d  %02d:%02d", tm.tm_mday, tm.tm_mon + 1, tm.tm_year + 1900,
-                 tm.tm_hour, tm.tm_min);
     } else {
-      swprintf_s(lbl, L"%02d", tm.tm_min);
       swprintf_s(stamp, L"%02d/%02d/%04d  %02d:%02d", tm.tm_mday, tm.tm_mon + 1, tm.tm_year + 1900,
                  tm.tm_hour, tm.tm_min);
     }
     labels[i] = lbl;
     stamps[i] = stamp;
   }
-  DrawLineSeriesChart(g, x, y, w, h, buckets, tiny, muted, &labels, false, state, &stamps);
+  REAL xHalf = 14.0f;
+  if (windowMinutes > 4 * 60 && bucketMinutes >= 15)
+    xHalf = 12.0f;
+  else if (bucketMinutes >= 15)
+    xHalf = 18.0f;
+  else if (windowMinutes <= 90 && bucketMinutes <= 5)
+    xHalf = 11.0f;
+  DrawLineSeriesChart(g, x, y, w, h, buckets, tiny, muted, &labels, false, state, &stamps, false,
+                      true, xHalf);
 }
 
 static int CountActiveBuckets(const std::vector<double>& v) {
@@ -711,6 +818,39 @@ static std::vector<double> MergeBuckets(const std::vector<double>& src, int fact
   return out;
 }
 
+static double SumBucketTokens(const std::vector<double>& v) {
+  double s = 0;
+  for (double x : v) s += x;
+  return s;
+}
+
+static double ResolveRingTokenTotal(const AppState& state) {
+  const BillingSnapshot& snap = state.snapshot;
+  if (snap.totalTokens > 0) return snap.totalTokens;
+
+  double sum = 0;
+  for (const auto& m : snap.models) sum += m.tokens;
+  if (sum > 0) return sum;
+
+  for (const auto& d : state.stats.last30Days) {
+    if (d.totalTokens > 0) sum += d.totalTokens;
+  }
+  if (sum > 0) return sum;
+
+  if (!state.accountEmail.empty()) {
+    const auto days = HistoryStore::Instance().GetCalendarDays(30, state.accountEmail);
+    for (const auto& d : days) {
+      if (d.totalTokens > 0) sum += d.totalTokens;
+    }
+  }
+  if (sum > 0) return sum;
+
+  double recent = SumBucketTokens(state.hourlyTokenBuckets);
+  if (recent <= 0) recent = SumBucketTokens(state.quarterHourTokenBuckets);
+  if (recent <= 0) recent = SumBucketTokens(state.minuteTokenBuckets);
+  return recent;
+}
+
 REAL DrawGlobalOverview(Graphics& g, AppState& state, int w, int h, Font& tiny, Font& small,
                         Font& /*mono*/, Font& /*hero*/, SolidBrush& white, SolidBrush& muted,
                         SolidBrush& /*mint*/, SolidBrush& sky, SolidBrush& amber) {
@@ -721,7 +861,7 @@ REAL DrawGlobalOverview(Graphics& g, AppState& state, int w, int h, Font& tiny, 
   const REAL footerHint =
       (!state.expanded && state.viewMode == ViewMode::Overview) ? 36.0f : 22.0f;
 
-  const REAL metricsStackH = 108.0f;
+  const REAL metricsStackH = kShowAdditionalQuotaRow ? 86.0f : 52.0f;
   const REAL minChartsH = 118.0f;
   REAL ringSpace = (REAL)h - top - footerHint - metricsStackH - minChartsH;
   if (ringSpace < 96) ringSpace = 96;
@@ -734,7 +874,7 @@ REAL DrawGlobalOverview(Graphics& g, AppState& state, int w, int h, Font& tiny, 
 
   const double pct = state.snapshot.usagePercent;
   const bool alert = state.snapshot.alertTriggered;
-  const int warnFrom = state.alertThreshold > 0 ? state.alertThreshold : 80;
+  const int warnFrom = state.alertThreshold > 0 ? state.alertThreshold : 75;
 
   const double total = state.snapshot.usagePercent;
   const double incl =
@@ -743,22 +883,24 @@ REAL DrawGlobalOverview(Graphics& g, AppState& state, int w, int h, Font& tiny, 
 
   const REAL ringCx = (REAL)w * 0.5f;
   const REAL ringCy = top + ringR + 2;
-  DrawRing(g, ringCx, ringCy, ringR, ringThick, pct < 0 ? 0 : pct, alert, warnFrom);
+  const double ringTokens = ResolveRingTokenTotal(state);
+  const double ringLabelPct = incl >= 0 ? incl : pct;
+  DrawRing(g, ringCx, ringCy, ringR, ringThick, pct < 0 ? 0 : pct, alert, warnFrom, ringTokens,
+           ringLabelPct);
 
   wchar_t line[160];
   wchar_t row[64];
   REAL rowY = ringCy + ringR + 12;
   SolidBrush rose(Color(255, 251, 113, 133));
-  if (incl >= 0) {
-    swprintf_s(row, incl >= 99.95 && add > 0 ? L"%.0f%%" : L"%.1f%%", incl);
-    rowY = DrawMetricRow(g, blockX, rowY, blockW, L"Quota global", row, tiny, muted, white);
+  if (kShowAdditionalQuotaRow) {
+    if (add > 0) {
+      swprintf_s(row, L"%.1f%%", add);
+      rowY = DrawMetricRow(g, blockX, rowY, blockW, L"Additionnel", row, tiny, muted, rose);
+    } else if (incl >= 0) {
+      rowY = DrawMetricRow(g, blockX, rowY, blockW, L"Additionnel", L"0%", tiny, muted, sky);
+    }
   }
-  if (add > 0) {
-    swprintf_s(row, L"%.1f%%", add);
-    rowY = DrawMetricRow(g, blockX, rowY, blockW, L"Additionnel", row, tiny, muted, rose);
-  } else if (incl >= 0) {
-    rowY = DrawMetricRow(g, blockX, rowY, blockW, L"Additionnel", L"0%", tiny, muted, sky);
-  }
+  (void)add;
 
   if (st.daysRemaining > 0) {
     if (st.daysRemaining == 1)
@@ -794,16 +936,8 @@ REAL DrawGlobalOverview(Graphics& g, AppState& state, int w, int h, Font& tiny, 
 
   std::vector<double> perMinute = state.minuteTokenBuckets;
   if (perMinute.empty()) perMinute.assign(180, 0);
-  AdaptiveRealtime rt = BuildAdaptiveRealtime(perMinute);
-
-  std::vector<double> hourSeries = state.quarterHourTokenBuckets;
-  int hourBucketMin = 15;
-  if (hourSeries.empty()) {
-    std::vector<double> hourly = state.hourlyTokenBuckets;
-    if (hourly.empty()) hourly.assign(24, 0);
-    hourSeries = hourly;
-    hourBucketMin = 60;
-  }
+  AdaptiveBucketSeries rt = BuildAdaptiveRealtime(perMinute);
+  AdaptiveBucketSeries longRt = BuildAdaptiveLongChart(perMinute, state.quarterHourTokenBuckets);
 
   const REAL titleH = 16;
   const REAL gap = 10;
@@ -816,9 +950,9 @@ REAL DrawGlobalOverview(Graphics& g, AppState& state, int w, int h, Font& tiny, 
 
   wchar_t rtTitle[80];
   if (rt.bucketMinutes <= 1)
-    swprintf_s(rtTitle, L"Temps reel · tokens / min (%d min)", rt.windowMinutes);
+    swprintf_s(rtTitle, L"Temps reel · tok/min (%d min)", rt.windowMinutes);
   else
-    swprintf_s(rtTitle, L"Temps reel · tokens / %d min (%d min)", rt.bucketMinutes, rt.windowMinutes);
+    swprintf_s(rtTitle, L"Temps reel · tok / %d min (%d min)", rt.bucketMinutes, rt.windowMinutes);
   g.DrawString(rtTitle, -1, &small, PointF(margin, chartTop), &white);
   chartTop += titleH;
   DrawBucketLineChart(g, margin, chartTop, innerW, minuteH, rt.values, rt.bucketMinutes, tiny, muted,
@@ -833,14 +967,25 @@ REAL DrawGlobalOverview(Graphics& g, AppState& state, int w, int h, Font& tiny, 
   chartTop += minuteH + gap;
 
   if (showHour && hourH > 0) {
-    wchar_t hourTitle[72];
-    if (hourBucketMin >= 60)
-      swprintf_s(hourTitle, L"Tokens / heure (%d h)", (int)hourSeries.size());
+    wchar_t hourTitle[80];
+    const int winH = (longRt.windowMinutes + 59) / 60;
+    if (longRt.bucketMinutes >= 60)
+      swprintf_s(hourTitle, L"tok/h (%d h)", winH);
+    else if (longRt.bucketMinutes > 1)
+      swprintf_s(hourTitle, L"tok / %d min (%d h)", longRt.bucketMinutes, winH);
     else
-      swprintf_s(hourTitle, L"Tokens / %d min (12 h)", hourBucketMin);
+      swprintf_s(hourTitle, L"tok/min (%d h)", winH);
     g.DrawString(hourTitle, -1, &small, PointF(margin, chartTop), &white);
     chartTop += titleH;
-    DrawBucketLineChart(g, margin, chartTop, innerW, hourH, hourSeries, hourBucketMin, tiny, muted, &state);
+    DrawBucketLineChart(g, margin, chartTop, innerW, hourH, longRt.values, longRt.bucketMinutes, tiny,
+                        muted, &state);
+    if (CountActiveBuckets(longRt.values) == 0) {
+      StringFormat center;
+      center.SetAlignment(StringAlignmentCenter);
+      center.SetLineAlignment(StringAlignmentCenter);
+      g.DrawString(L"Pas encore d'activite sur cette fenetre", -1, &tiny,
+                   RectF(margin, chartTop, innerW, hourH - 16), &center, &muted);
+    }
     chartTop += hourH + 4;
   }
   return chartTop;
@@ -920,12 +1065,7 @@ void DrawStatsView(Graphics& g, AppState& state, int w, int h, Font& tiny, Font&
   }
 
   if (st.avgDailyTokens >= 0) {
-    if (st.avgDailyTokens >= 1000000)
-      swprintf_s(line, L"Moy. %.1f M tokens/j", st.avgDailyTokens / 1000000.0);
-    else if (st.avgDailyTokens >= 1000)
-      swprintf_s(line, L"Moy. %.1f k tokens/j", st.avgDailyTokens / 1000.0);
-    else
-      swprintf_s(line, L"Moy. %.0f tokens/j", st.avgDailyTokens);
+    FormatTokPerDay(st.avgDailyTokens, line, 200);
     g.DrawString(line, -1, &tiny, PointF(margin, y), &muted);
   }
   if (st.daysRecorded > 0) {
@@ -969,7 +1109,7 @@ void DrawStatsView(Graphics& g, AppState& state, int w, int h, Font& tiny, Font&
   // 1) 14 jours — points toutes les 6 h
   const bool chartTokens = DaysHaveTokenTotals(last14);
   if (!last14.empty()) {
-    g.DrawString(chartTokens ? L"Tokens, 14 derniers jours" : L"Quota (%), 14 derniers jours", -1, &small,
+    g.DrawString(chartTokens ? L"tok/jour · 14 derniers jours" : L"Quota (%), 14 derniers jours", -1, &small,
                  PointF(margin, y), &white);
     y += titleH;
     DrawDailyHistoryChart(g, margin, y, innerW, chart14H, last14, tiny, muted, &state);
@@ -979,21 +1119,11 @@ void DrawStatsView(Graphics& g, AppState& state, int w, int h, Font& tiny, Font&
   // 2) mois (30 j)
   if (chartMonthH > 0 && !month.empty()) {
     const bool monthTokens = DaysHaveTokenTotals(month);
-    g.DrawString(monthTokens ? L"Tokens, 30 derniers jours" : L"Quota (%), 30 derniers jours", -1, &small,
+    g.DrawString(monthTokens ? L"tok/jour · 30 derniers jours" : L"Quota (%), 30 derniers jours", -1, &small,
                  PointF(margin, y), &white);
     y += titleH;
     DrawDailyHistoryChart(g, margin, y, innerW, chartMonthH, month, tiny, muted, &state);
   }
-}
-
-static void FormatTokensBrief(double tokens, wchar_t* buf, size_t n) {
-  if (tokens < 0 || tokens == 0) {
-    wcsncpy_s(buf, n, L"-", _TRUNCATE);
-    return;
-  }
-  if (tokens >= 1000000.0) swprintf_s(buf, n, L"%.1f M", tokens / 1000000.0);
-  else if (tokens >= 1000.0) swprintf_s(buf, n, L"%.0f k", tokens / 1000.0);
-  else swprintf_s(buf, n, L"%.0f", tokens);
 }
 
 void DrawAccountsView(Graphics& g, AppState& state, int w, int h, Font& tiny, Font& small,
@@ -1038,7 +1168,7 @@ void DrawAccountsView(Graphics& g, AppState& state, int w, int h, Font& tiny, Fo
       wcsncpy_s(pct, L"-", _TRUNCATE);
 
     wchar_t tok[24];
-    FormatTokensBrief(acc.latestTokens, tok, 24);
+    FormatTokCompact(acc.latestTokens, tok, 24, true);
 
     StringFormat farFmt;
     farFmt.SetAlignment(StringAlignmentFar);
@@ -1072,7 +1202,7 @@ void DrawAccountsView(Graphics& g, AppState& state, int w, int h, Font& tiny, Fo
   if (chartH < chartMin) chartH = chartMin;
 
   const wchar_t* chartTitle = multi.chartAsPercent ? L"Quota du cycle (%) · 30 jours"
-                                                   : L"Tokens / jour · 30 jours";
+                                                   : L"tok/jour · 30 jours";
   g.DrawString(chartTitle, -1, &small, PointF(margin, y), &white);
   y += titleH;
   g.DrawString(L"3 comptes · points relies (chute = nouveau cycle)", -1, &tiny, PointF(margin, y), &muted);
@@ -1150,7 +1280,10 @@ int HitTestChartPoint(const AppState& state, int x, int y) {
     if ((column || grouped) && inChart) {
       const float half = column ? hit.hitHalfWidth : 24.0f;
       if (std::fabs(dx) > half) continue;
-      d = dx * dx + dy * dy * 0.1f;
+      if (column && hit.crossY1 > hit.crossY0 &&
+          (y < hit.crossY0 || y > hit.crossY1))
+        continue;
+      d = column ? std::fabs(dx) : dx * dx + dy * dy * 0.1f;
     } else {
       d = dx * dx + dy * dy;
       if (d > r2) continue;
@@ -1170,7 +1303,102 @@ bool PointInChartArea(const AppState& state, int x, int y) {
   return false;
 }
 
-static void DrawChartPopover(Graphics& g, const ChartHoverPoint& hp, Font& tiny, int windowW) {
+bool UiMotionEnabled() {
+  BOOL on = TRUE;
+  SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &on, 0);
+  return on != FALSE;
+}
+
+float LoaderPhase01() {
+  return (float)(GetTickCount64() % 1400) / 1400.0f;
+}
+
+void DrawShimmerBar(Graphics& g, const RectF& r, float phase, REAL radius = 8.0f) {
+  DrawRoundRect(g, r, radius, Color(34, 255, 255, 255), Color(28, 255, 255, 255));
+  const REAL span = r.Width + 48.0f;
+  const REAL x0 = r.X - 24.0f + span * phase;
+  LinearGradientBrush shine(
+      PointF(x0, r.Y), PointF(x0 + span * 0.55f, r.Y),
+      Color(0, 255, 255, 255), Color(90, 52, 211, 153));
+  GraphicsPath clipPath;
+  REAL d = radius * 2;
+  clipPath.AddArc(r.X, r.Y, d, d, 180, 90);
+  clipPath.AddArc(r.GetRight() - d, r.Y, d, d, 270, 90);
+  clipPath.AddArc(r.GetRight() - d, r.GetBottom() - d, d, d, 0, 90);
+  clipPath.AddArc(r.X, r.GetBottom() - d, d, d, 90, 90);
+  clipPath.CloseFigure();
+  g.SetClip(&clipPath);
+  g.FillRectangle(&shine, r);
+  g.ResetClip();
+}
+
+void DrawIndeterminateRing(Graphics& g, REAL cx, REAL cy, REAL radius, REAL thickness, float phase,
+                           bool motion) {
+  RectF box(cx - radius, cy - radius, radius * 2, radius * 2);
+  Pen track(Color(48, 255, 255, 255), thickness);
+  track.SetStartCap(LineCapRound);
+  track.SetEndCap(LineCapRound);
+  g.DrawArc(&track, box, 0, 360);
+
+  REAL start = motion ? -90.0f + phase * 360.0f : -90.0f;
+  REAL sweep = motion ? 250.0f : 200.0f;
+  BYTE alpha = motion ? (BYTE)255 : (BYTE)(190 + 50 * std::sin(phase * 3.14159265f * 2));
+  Pen arc(Color(alpha, 52, 211, 153), thickness);
+  arc.SetStartCap(LineCapRound);
+  arc.SetEndCap(LineCapRound);
+  g.DrawArc(&arc, box, start, sweep);
+}
+
+void DrawBootstrapLoader(Graphics& g, const AppState& state, int w, int h, Font& small, Font& tiny,
+                         SolidBrush& white, SolidBrush& muted, SolidBrush& mint) {
+  const REAL top = 82.0f;
+  const REAL bottomPad = 26.0f;
+  const REAL areaH = (REAL)h - top - bottomPad;
+  const REAL margin = 14.0f;
+  const REAL innerW = (REAL)w - 2 * margin;
+  const bool motion = UiMotionEnabled();
+  const float phase = LoaderPhase01();
+
+  RectF panel(margin, top, innerW, areaH);
+  DrawRoundRect(g, panel, 14, Color(22, 15, 23, 42), Color(42, 52, 211, 153));
+
+  const REAL ringR = std::min(innerW * 0.22f, areaH * 0.18f);
+  const REAL ringCx = (REAL)w * 0.5f;
+  const REAL ringCy = top + areaH * 0.22f;
+  DrawIndeterminateRing(g, ringCx, ringCy, std::max(ringR, 34.0f), 4.0f, phase, motion);
+
+  ULONGLONG elapsed = state.loadingSince ? GetTickCount64() - state.loadingSince : 0;
+  const wchar_t* status =
+      elapsed < 500 ? L"Lancement…"
+                    : (state.accountEmail.empty() ? L"Lecture du token Cursor…"
+                                                  : L"Synchronisation du compte…");
+
+  StringFormat center;
+  center.SetAlignment(StringAlignmentCenter);
+  center.SetLineAlignment(StringAlignmentNear);
+  g.DrawString(status, -1, &small, RectF(margin, ringCy + ringR + 10, innerW, 22), &center, &white);
+
+  REAL shY = ringCy + ringR + 44;
+  const REAL barH = 12.0f;
+  const REAL barGap = 10.0f;
+  DrawShimmerBar(g, RectF(margin + innerW * 0.12f, shY, innerW * 0.76f, barH), phase);
+  shY += barH + barGap;
+  DrawShimmerBar(g, RectF(margin + innerW * 0.18f, shY, innerW * 0.52f, barH), phase + 0.12f);
+  shY += barH + barGap;
+  DrawShimmerBar(g, RectF(margin + innerW * 0.22f, shY, innerW * 0.44f, barH), phase + 0.24f);
+
+  shY += barH + 18;
+  const REAL chartH = std::max(52.0f, areaH - (shY - top) - 58);
+  DrawShimmerBar(g, RectF(margin, shY, innerW, chartH * 0.48f), phase + 0.08f, 10);
+  shY += chartH * 0.48f + 10;
+  DrawShimmerBar(g, RectF(margin, shY, innerW, std::max(40.0f, chartH * 0.42f)), phase + 0.2f, 10);
+
+  g.DrawString(L"Actuel · historique · comptes", -1, &tiny,
+               RectF(margin, top + areaH - 22, innerW, 18), &center, &muted);
+  (void)mint;
+}
+
+void DrawChartPopover(Graphics& g, const ChartHoverPoint& hp, Font& tiny, int windowW) {
   const bool multi = !hp.accountLines.empty();
   wchar_t val[48];
   if (!multi) FormatHoverValueLine(hp, val, 48);
@@ -1341,8 +1569,12 @@ void PaintWidget(HWND hwnd, HDC hdc, AppState& state) {
   wchar_t a[40], b[40];
   const auto& models = state.snapshot.models;
 
+  const bool bootstrap = state.loading && !state.initialLoadDone;
+
   REAL overviewBottom = 0;
-  if (state.viewMode == ViewMode::Overview) {
+  if (bootstrap) {
+    DrawBootstrapLoader(g, state, w, h, small, tiny, white, muted, mint);
+  } else if (state.viewMode == ViewMode::Overview) {
     overviewBottom =
         DrawGlobalOverview(g, state, w, h, tiny, small, mono, hero, white, muted, mint, sky, amber);
   } else if (state.viewMode == ViewMode::Statistics) {
@@ -1357,13 +1589,13 @@ void PaintWidget(HWND hwnd, HDC hdc, AppState& state) {
                            : std::wstring(state.statusError.begin(), state.statusError.end());
     if (err.size() > 32) err = err.substr(0, 30) + L"..";
     g.DrawString(err.c_str(), -1, &small, PointF(12, (REAL)h - 26), &danger);
-  } else if (!state.expanded && state.viewMode == ViewMode::Overview) {
+  } else if (!bootstrap && !state.expanded && state.viewMode == ViewMode::Overview) {
     g.DrawString(L"Double-clic pour le detail · historique dans l'onglet", -1, &tiny, PointF(14, (REAL)h - 38),
                  &muted);
   }
 
   // Modeles uniquement en vue etendue (sinon chevauche le graphique horaire)
-  if (state.viewMode == ViewMode::Overview && state.expanded) {
+  if (!bootstrap && state.viewMode == ViewMode::Overview && state.expanded) {
     const int maxRows = 8;
     REAL yStart = overviewBottom > 0 ? overviewBottom + 4 : 260.0f;
     if (!models.empty() && yStart + 40 < h - 24) {
@@ -1375,7 +1607,7 @@ void PaintWidget(HWND hwnd, HDC hdc, AppState& state) {
         const auto& m = models[i];
         std::wstring name(m.name.begin(), m.name.end());
         if (name.size() > 22) name = name.substr(0, 20) + L"..";
-        FormatTokens(m.tokens, a, 40);
+        FormatTokCompact(m.tokens, a, 40);
         FormatPct(m.percent, b, 40);
 
         DrawRoundRect(g, RectF(12, y, (REAL)w - 24, 26), 8, Color(24, 255, 255, 255), Color(35, 255, 255, 255));

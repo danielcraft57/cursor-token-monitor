@@ -44,7 +44,7 @@ struct BillingSnapshot {
   std::vector<ModelUsage> cursorModels;
   std::vector<ModelUsage> otherModels;
   bool alertTriggered = false;
-  int alertThreshold = 80;
+  int alertThreshold = 75;
   // Free / Plus : un seul plafond (pas de jauge API distincte cote Cursor)
   bool singleUsagePool = false;
   std::vector<double> hourlyTokenBuckets;
@@ -69,7 +69,7 @@ struct DailyUsageDay {
 };
 
 BillingSnapshot FetchBillingSnapshot(const std::string& token,
-                                     int alertThreshold = 80,
+                                     int alertThreshold = 75,
                                      const std::string& membershipHint = {});
 std::vector<DailyUsageDay> FetchDailyUsageHistory(const std::string& token, int days = 14);
 // Buckets de consommation (tokens) sur une fenetre glissante — bucketMinutes doit diviser windowMinutes.
@@ -77,9 +77,9 @@ std::vector<double> FetchTokenTimeBuckets(const std::string& token, int windowMi
 void MergeBillingItemsPage(const std::string& jsonBody,
                            std::unordered_map<std::string, DailyUsageDay>& daysByDate);
 BillingSnapshot ParsePeriodUsageJson(const std::string& periodJson,
-                                     int alertThreshold = 80,
+                                     int alertThreshold = 75,
                                      const std::string& planName = {});
 void MergeAggregatedModels(BillingSnapshot& snap, const std::string& aggregatedJson);
 BillingSnapshot ParseBillingFromJson(const std::string& usageJson,
                                      const std::string& summaryJson,
-                                     int alertThreshold = 80);
+                                     int alertThreshold = 75);

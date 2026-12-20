@@ -47,12 +47,15 @@ target_link_libraries(cursor-token-monitor PRIVATE
   user32
   shell32
   ole32
+  winmm
   comctl32
   dwmapi
   comdlg32
   uuid
   propsys
   shlwapi
+  shell32
+  advapi32
 )
 
 if(MINGW)

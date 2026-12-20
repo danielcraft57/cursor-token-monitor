@@ -5,6 +5,19 @@
 #include <gdiplus.h>
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
+  ApplyProcessAppIdentity();
+
+  HANDLE instanceMutex =
+      CreateMutexW(nullptr, TRUE, kSingleInstanceMutexName);
+  if (GetLastError() == ERROR_ALREADY_EXISTS) {
+    if (instanceMutex) CloseHandle(instanceMutex);
+    for (int i = 0; i < 40; ++i) {
+      if (ActivateMainWindowIfRunning()) return 0;
+      Sleep(50);
+    }
+    return 0;
+  }
+
   InitWin10Notifications();
 
   Gdiplus::GdiplusStartupInput gdiplusStartupInput;
@@ -15,7 +28,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
   HICON appIcon = LoadIconW(hInstance, MAKEINTRESOURCEW(IDI_APPICON));
   if (!appIcon) appIcon = LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
 
-  const wchar_t* cls = L"CursorTokenMonitorWidget";
+  const wchar_t* cls = kMainWindowClassName;
   WNDCLASSEXW wc{};
   wc.cbSize = sizeof(wc);
   wc.style = CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW;
