@@ -377,6 +377,7 @@ void HistoryStore::RecordSnapshot(const BillingSnapshot& snap, const std::string
   if (snap.totalTokens >= 0) RecordUsageTick(email, snap.totalTokens);
 
   Exec("COMMIT;");
+  ReconcileDailyTokensFromTicks(email);
 }
 
 void HistoryStore::RecordUsageTick(const std::string& email, double cumulativeTokens) {
@@ -396,7 +397,7 @@ void HistoryStore::RecordUsageTick(const std::string& email, double cumulativeTo
   sqlite3_step(stmt);
   sqlite3_finalize(stmt);
 
-  const long long cutoff = (long long)now - 48LL * 3600;
+  const long long cutoff = (long long)now - 35LL * 24 * 3600;
   if (sqlite3_prepare_v2(db_, "DELETE FROM usage_ticks WHERE account_id = ? AND recorded_unix < ?", -1, &stmt,
                          nullptr) == SQLITE_OK) {
     sqlite3_bind_int64(stmt, 1, accountId);
@@ -408,12 +409,20 @@ void HistoryStore::RecordUsageTick(const std::string& email, double cumulativeTo
 
 std::vector<double> HistoryStore::GetTokenBucketsFromTicks(const std::string& email, int windowMinutes,
                                                            int bucketMinutes) const {
+  if (windowMinutes <= 0) return {};
+  std::time_t now = std::time(nullptr);
+  return GetTokenBucketsFromTicksWindow(email, now - (std::time_t)windowMinutes * 60, windowMinutes,
+                                          bucketMinutes);
+}
+
+std::vector<double> HistoryStore::GetTokenBucketsFromTicksWindow(const std::string& email,
+                                                                 std::time_t windowStartUnix,
+                                                                 int windowMinutes,
+                                                                 int bucketMinutes) const {
   if (!db_ || email.empty() || windowMinutes <= 0 || bucketMinutes <= 0 || windowMinutes % bucketMinutes != 0)
     return {};
   const int buckets = windowMinutes / bucketMinutes;
   std::vector<double> out(buckets, 0);
-  std::time_t now = std::time(nullptr);
-  std::time_t windowStart = now - (std::time_t)windowMinutes * 60;
 
   sqlite3_stmt* stmt = nullptr;
   if (sqlite3_prepare_v2(db_,
@@ -424,7 +433,7 @@ std::vector<double> HistoryStore::GetTokenBucketsFromTicks(const std::string& em
                          -1, &stmt, nullptr) != SQLITE_OK)
     return out;
   sqlite3_bind_text(stmt, 1, email.c_str(), -1, SQLITE_STATIC);
-  sqlite3_bind_int64(stmt, 2, (long long)windowStart);
+  sqlite3_bind_int64(stmt, 2, (long long)windowStartUnix);
 
   double prevTokens = -1;
   const int bucketSec = bucketMinutes * 60;
@@ -434,7 +443,7 @@ std::vector<double> HistoryStore::GetTokenBucketsFromTicks(const std::string& em
     if (prevTokens >= 0 && tok >= prevTokens) {
       double delta = tok - prevTokens;
       if (delta > 0) {
-        int idx = (int)((ts - windowStart) / bucketSec);
+        int idx = (int)((ts - windowStartUnix) / bucketSec);
         if (idx >= 0 && idx < buckets) out[idx] += delta;
       }
     }
@@ -442,6 +451,72 @@ std::vector<double> HistoryStore::GetTokenBucketsFromTicks(const std::string& em
   }
   sqlite3_finalize(stmt);
   return out;
+}
+
+namespace {
+
+double PercentileInPlace(std::vector<double>& v, double q) {
+  if (v.empty()) return -1;
+  if (q <= 0) q = 0;
+  if (q >= 1) q = 1;
+  std::sort(v.begin(), v.end());
+  const double pos = q * (double)(v.size() - 1);
+  const size_t i = (size_t)pos;
+  const double frac = pos - (double)i;
+  if (i + 1 < v.size()) return v[i] * (1.0 - frac) + v[i + 1] * frac;
+  return v[i];
+}
+
+} // namespace
+
+BurnRateProfile HistoryStore::GetBurnRateProfile(const std::string& email, int lookbackHours) const {
+  BurnRateProfile p;
+  if (email.empty() || lookbackHours <= 0) return p;
+
+  const int windowMinutes = lookbackHours * 60;
+  std::vector<double> mins = GetTokenBucketsFromTicks(email, windowMinutes, 1);
+  if (mins.size() < 25) return p;
+
+  constexpr int kExcludeTailMin = 15;
+  const int usable = (int)mins.size() - kExcludeTailMin;
+  if (usable < 20) return p;
+
+  std::vector<double> fiveActive;
+  std::vector<double> fiveAll;
+  fiveAll.reserve((size_t)usable);
+  for (int i = 0; i + 5 <= usable; ++i) {
+    double s = 0;
+    for (int j = 0; j < 5; ++j) s += mins[i + j];
+    fiveAll.push_back(s);
+    if (s >= 400.0) fiveActive.push_back(s);
+  }
+
+  std::vector<double>& src = fiveActive.size() >= 8 ? fiveActive : fiveAll;
+  p.sampleWindows = (int)src.size();
+  if (src.empty()) return p;
+
+  std::vector<double> sorted = src;
+  p.median5 = PercentileInPlace(sorted, 0.50);
+  sorted = src;
+  p.p75_5 = PercentileInPlace(sorted, 0.75);
+  sorted = src;
+  p.p90_5 = PercentileInPlace(sorted, 0.90);
+  sorted = src;
+  p.p95_5 = PercentileInPlace(sorted, 0.95);
+
+  std::vector<double> perMinActive;
+  perMinActive.reserve((size_t)usable);
+  for (int i = 0; i < usable; ++i) {
+    if (mins[i] >= 80.0) perMinActive.push_back(mins[i]);
+  }
+  if (!perMinActive.empty()) {
+    std::vector<double> sortedMin = perMinActive;
+    p.medianPerMin = PercentileInPlace(sortedMin, 0.50);
+  } else {
+    p.medianPerMin = p.median5 > 0 ? p.median5 / 5.0 : -1;
+  }
+
+  return p;
 }
 
 void HistoryStore::UpsertDailyFromApi(const DailyUsageDay& day, const std::string& email) {
@@ -553,9 +628,85 @@ std::vector<DailyRecord> HistoryStore::GetLastDays(int days, const std::string& 
   return out;
 }
 
+std::unordered_map<std::string, double> HistoryStore::ComputeDailyTokensFromTicks(long long accountId) const {
+  std::unordered_map<std::string, double> out;
+  if (!db_ || accountId <= 0) return out;
+
+  sqlite3_stmt* stmt = nullptr;
+  if (sqlite3_prepare_v2(db_,
+                         "SELECT recorded_unix, total_tokens FROM usage_ticks "
+                         "WHERE account_id = ? ORDER BY recorded_unix ASC",
+                         -1, &stmt, nullptr) != SQLITE_OK)
+    return out;
+  sqlite3_bind_int64(stmt, 1, accountId);
+
+  double prev = -1;
+  while (sqlite3_step(stmt) == SQLITE_ROW) {
+    long long ts = sqlite3_column_int64(stmt, 0);
+    double tok = sqlite3_column_double(stmt, 1);
+    if (prev >= 0 && tok >= prev) {
+      const double delta = tok - prev;
+      if (delta > 0) {
+        std::time_t t = (std::time_t)ts;
+        std::tm tm{};
+        localtime_s(&tm, &t);
+        char buf[16];
+        std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
+        out[buf] += delta;
+      }
+    }
+    prev = tok;
+  }
+  sqlite3_finalize(stmt);
+  return out;
+}
+
+void HistoryStore::ReconcileDailyTokensFromTicks(const std::string& email) {
+  if (!db_ || email.empty()) return;
+  long long accountId = EnsureAccount(email);
+  if (accountId <= 0) return;
+
+  const auto byDate = ComputeDailyTokensFromTicks(accountId);
+  for (const auto& p : byDate) {
+    if (p.second < 1.0) continue;
+    long long id = FindDailyUsageId(accountId, p.first);
+    if (id == 0) {
+      UpsertDailyUsage(accountId, p.first, -1, -1, -1, p.second, 0, 0, false, true);
+      continue;
+    }
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_,
+                           "UPDATE daily_usage SET total_tokens = "
+                           "CASE WHEN total_tokens < ? THEN ? ELSE total_tokens END "
+                           "WHERE id = ?",
+                           -1, &stmt, nullptr) == SQLITE_OK) {
+      sqlite3_bind_double(stmt, 1, p.second);
+      sqlite3_bind_double(stmt, 2, p.second);
+      sqlite3_bind_int64(stmt, 3, id);
+      sqlite3_step(stmt);
+      sqlite3_finalize(stmt);
+    }
+  }
+}
+
 std::vector<DailyRecord> HistoryStore::GetCalendarDays(int days, const std::string& email) const {
   std::vector<DailyRecord> filled;
   if (days <= 0) return filled;
+
+  long long accountId = 0;
+  {
+    sqlite3_stmt* stmt = nullptr;
+    std::string key = email.empty() ? "unknown" : email;
+    if (sqlite3_prepare_v2(db_, "SELECT id FROM accounts WHERE email = ? COLLATE NOCASE", -1, &stmt,
+                           nullptr) == SQLITE_OK) {
+      sqlite3_bind_text(stmt, 1, key.c_str(), -1, SQLITE_STATIC);
+      if (sqlite3_step(stmt) == SQLITE_ROW) accountId = sqlite3_column_int64(stmt, 0);
+      sqlite3_finalize(stmt);
+    }
+  }
+
+  const auto tickDaily = accountId > 0 ? ComputeDailyTokensFromTicks(accountId)
+                                       : std::unordered_map<std::string, double>{};
 
   auto existing = GetLastDays(days + 5, email);
   std::unordered_map<std::string, DailyRecord> byDate;
@@ -571,13 +722,18 @@ std::vector<DailyRecord> HistoryStore::GetCalendarDays(int days, const std::stri
     std::string date = buf;
     auto it = byDate.find(date);
     if (it != byDate.end()) {
-      filled.push_back(it->second);
+      DailyRecord r = it->second;
+      auto tt = tickDaily.find(date);
+      if (tt != tickDaily.end() && tt->second > r.totalTokens) r.totalTokens = tt->second;
+      filled.push_back(r);
     } else {
       DailyRecord empty;
       empty.date = date;
       empty.usagePercent = 0;
       empty.totalTokens = 0;
       empty.totalSpend = 0;
+      auto tt = tickDaily.find(date);
+      if (tt != tickDaily.end()) empty.totalTokens = tt->second;
       filled.push_back(empty);
     }
   }
@@ -647,6 +803,306 @@ int HistoryStore::TotalDays(const std::string& email) const {
   if (sqlite3_step(stmt) == SQLITE_ROW) count = sqlite3_column_int(stmt, 0);
   sqlite3_finalize(stmt);
   return count;
+}
+
+namespace {
+
+std::wstring ShortEmailLabel(const std::string& email) {
+  if (email.empty()) return L"?";
+  std::wstring w(email.begin(), email.end());
+  const size_t at = w.find(L'@');
+  if (at != std::wstring::npos && at > 0) {
+    std::wstring user = w.substr(0, at);
+    if (user.size() > 14) user = user.substr(0, 13) + L"…";
+    return user;
+  }
+  if (w.size() > 14) return w.substr(0, 12) + L"…";
+  return w;
+}
+
+} // namespace
+
+std::vector<AccountOverview> HistoryStore::ListAccountOverviews(const std::string& activeEmail) const {
+  std::vector<AccountOverview> out;
+  if (!db_) return out;
+
+  sqlite3_stmt* stmt = nullptr;
+  const char* sql =
+      "SELECT a.email, COALESCE(a.plan_name, ''), "
+      "(SELECT COUNT(*) FROM daily_usage d WHERE d.account_id = a.id), "
+      "(SELECT d.usage_percent FROM daily_usage d WHERE d.account_id = a.id "
+      " ORDER BY d.usage_date DESC LIMIT 1), "
+      "(SELECT d.total_tokens FROM daily_usage d WHERE d.account_id = a.id "
+      " ORDER BY d.usage_date DESC LIMIT 1) "
+      "FROM accounts a ORDER BY a.updated_at DESC";
+
+  if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) return out;
+  while (sqlite3_step(stmt) == SQLITE_ROW) {
+    AccountOverview row;
+    const unsigned char* em = sqlite3_column_text(stmt, 0);
+    const unsigned char* plan = sqlite3_column_text(stmt, 1);
+    if (em) row.email = reinterpret_cast<const char*>(em);
+    if (plan) row.planName = reinterpret_cast<const char*>(plan);
+    row.snapshotDays = sqlite3_column_int(stmt, 2);
+    if (sqlite3_column_type(stmt, 3) != SQLITE_NULL)
+      row.latestUsagePercent = sqlite3_column_double(stmt, 3);
+    if (sqlite3_column_type(stmt, 4) != SQLITE_NULL)
+      row.latestTokens = sqlite3_column_double(stmt, 4);
+    if (!activeEmail.empty() && _stricmp(row.email.c_str(), activeEmail.c_str()) == 0)
+      row.isActive = true;
+    out.push_back(row);
+  }
+  sqlite3_finalize(stmt);
+  return out;
+}
+
+namespace {
+
+bool IsBillingCycleReset(double prevPct, double curPct) {
+  if (prevPct < 8 || curPct < 0) return false;
+  if (curPct <= 12 && prevPct >= 20) return true;
+  if (curPct < prevPct - 16.0) return true;
+  return false;
+}
+
+bool DayMeasured(const DailyRecord& d) {
+  return d.snapshotCount > 0 || d.usagePercent >= 0.5;
+}
+
+int CountTokenDays(const std::vector<DailyRecord>& days) {
+  int n = 0;
+  for (const auto& d : days)
+    if (d.totalTokens >= 800.0) ++n;
+  return n;
+}
+
+// Le % Cursor est deja cumule dans le cycle : on propage jusqu'au prochain reset.
+std::vector<double> CycleQuotaSeries(const std::vector<DailyRecord>& days) {
+  std::vector<double> out(days.size(), -1);
+  double carry = -1;
+  for (size_t i = 0; i < days.size(); ++i) {
+    if (DayMeasured(days[i]) && days[i].usagePercent >= 0) {
+      const double p = days[i].usagePercent;
+      if (carry >= 0 && IsBillingCycleReset(carry, p)) {
+        // Coupe nette : le jour du reset repart a la nouvelle valeur
+        carry = p;
+      } else {
+        carry = p;
+      }
+      out[i] = carry;
+    } else if (carry >= 0) {
+      out[i] = carry;
+    }
+  }
+  // Tronquer le debut tant qu'aucune mesure n'existe
+  size_t first = 0;
+  while (first < out.size() && out[first] < 0) ++first;
+  for (size_t i = 0; i < first; ++i) out[i] = -1;
+  return out;
+}
+
+struct WeekSeries {
+  std::vector<std::wstring> labels;
+  std::vector<std::string> weekStarts;
+  std::vector<double> values;
+};
+
+WeekSeries BuildWeeklyQuotaPeaks(const std::vector<DailyRecord>& days) {
+  WeekSeries r;
+  if (days.empty()) return r;
+  const int nWeeks = (int)((days.size() + 6) / 7);
+  r.values.assign((size_t)nWeeks, -1);
+  r.labels.resize((size_t)nWeeks);
+  r.weekStarts.resize((size_t)nWeeks);
+  for (int w = 0; w < nWeeks; ++w) {
+    const int start = w * 7;
+    if (start >= (int)days.size()) break;
+    r.weekStarts[(size_t)w] = days[(size_t)start].date;
+    wchar_t lbl[12] = L"";
+    if (days[(size_t)start].date.size() >= 10)
+      swprintf_s(lbl, L"%c%c/%c%c", days[(size_t)start].date[8], days[(size_t)start].date[9],
+                 days[(size_t)start].date[5], days[(size_t)start].date[6]);
+    r.labels[(size_t)w] = lbl;
+  }
+  for (size_t i = 0; i < days.size(); ++i) {
+    const int w = (int)i / 7;
+    if (w >= nWeeks) break;
+    if (!DayMeasured(days[i]) || days[i].usagePercent < 0) continue;
+    const double p = days[i].usagePercent;
+    if (r.values[(size_t)w] < 0 || p > r.values[(size_t)w]) r.values[(size_t)w] = p;
+  }
+  return r;
+}
+
+WeekSeries BuildWeeklyTokenTotals(const std::vector<DailyRecord>& days) {
+  WeekSeries r;
+  if (days.empty()) return r;
+  const int nWeeks = (int)((days.size() + 6) / 7);
+  r.values.assign((size_t)nWeeks, 0);
+  r.labels.resize((size_t)nWeeks);
+  r.weekStarts.resize((size_t)nWeeks);
+  for (int w = 0; w < nWeeks; ++w) {
+    const int start = w * 7;
+    if (start >= (int)days.size()) break;
+    r.weekStarts[(size_t)w] = days[(size_t)start].date;
+    wchar_t lbl[12] = L"";
+    if (days[(size_t)start].date.size() >= 10)
+      swprintf_s(lbl, L"%c%c/%c%c", days[(size_t)start].date[8], days[(size_t)start].date[9],
+                 days[(size_t)start].date[5], days[(size_t)start].date[6]);
+    r.labels[(size_t)w] = lbl;
+  }
+  for (size_t i = 0; i < days.size(); ++i) {
+    const int w = (int)i / 7;
+    if (w >= nWeeks) break;
+    if (days[i].totalTokens > 0) r.values[(size_t)w] += days[i].totalTokens;
+  }
+  for (double& v : r.values)
+    if (v <= 0) v = -1;
+  return r;
+}
+
+std::vector<double> DailyTokenSeries(const std::vector<DailyRecord>& days) {
+  std::vector<double> out;
+  out.reserve(days.size());
+  for (const auto& d : days) {
+    if (d.totalTokens > 0) out.push_back(d.totalTokens);
+    else if (DayMeasured(d)) out.push_back(0);
+    else out.push_back(-1);
+  }
+  return out;
+}
+
+std::vector<double> CycleTokenCumulSeries(const std::vector<DailyRecord>& days) {
+  std::vector<double> out;
+  out.reserve(days.size());
+  double cumul = 0;
+  double lastPct = -1;
+  bool started = false;
+  for (const auto& d : days) {
+    if (lastPct >= 0 && DayMeasured(d) && IsBillingCycleReset(lastPct, d.usagePercent)) {
+      cumul = 0;
+      started = false;
+    }
+    if (d.totalTokens > 0) {
+      cumul += d.totalTokens;
+      started = true;
+    }
+    if (started && cumul > 0) out.push_back(cumul);
+    else out.push_back(-1);
+    if (DayMeasured(d) && d.usagePercent >= 0) lastPct = d.usagePercent;
+  }
+  return out;
+}
+
+bool AccountHasRecentHistory(const HistoryStore& store, const std::string& email, int calendarDays) {
+  auto days = store.GetCalendarDays(calendarDays, email);
+  for (const auto& d : days) {
+    if (d.totalTokens > 0) return true;
+    if (d.usagePercent > 0.5) return true;
+  }
+  return false;
+}
+
+std::vector<AccountOverview> PickAccountsForChart(const std::vector<AccountOverview>& all, int maxAccounts,
+                                                  const HistoryStore& store, int calendarDays) {
+  std::vector<AccountOverview> sorted = all;
+  std::stable_sort(sorted.begin(), sorted.end(),
+                   [](const AccountOverview& a, const AccountOverview& b) {
+                     if (a.isActive != b.isActive) return a.isActive;
+                     if (a.snapshotDays != b.snapshotDays) return a.snapshotDays > b.snapshotDays;
+                     return a.latestUsagePercent > b.latestUsagePercent;
+                   });
+
+  std::vector<AccountOverview> picked;
+  auto tryAdd = [&](const AccountOverview& acc) {
+    if ((int)picked.size() >= maxAccounts) return;
+    for (const auto& p : picked)
+      if (_stricmp(p.email.c_str(), acc.email.c_str()) == 0) return;
+    if (!AccountHasRecentHistory(store, acc.email, calendarDays)) return;
+    picked.push_back(acc);
+  };
+
+  for (const auto& a : sorted)
+    if (a.isActive) tryAdd(a);
+  for (const auto& a : sorted) tryAdd(a);
+
+  if (picked.empty() && !sorted.empty()) {
+    for (int i = 0; i < maxAccounts && i < (int)sorted.size(); ++i) picked.push_back(sorted[i]);
+  }
+  return picked;
+}
+
+} // namespace
+
+DailyChartSeries HistoryStore::BuildDailyChartSeries(const std::vector<DailyRecord>& days) const {
+  DailyChartSeries out;
+  if (days.empty()) return out;
+  out.asPercent = CountTokenDays(days) < std::max(6, (int)days.size() / 5);
+  out.values = out.asPercent ? CycleQuotaSeries(days) : DailyTokenSeries(days);
+  out.dayLabels.reserve(days.size());
+  out.stamps.reserve(days.size());
+  for (const auto& d : days) {
+    wchar_t lbl[8] = {};
+    wchar_t stamp[32] = {};
+    if (d.date.size() >= 10) {
+      lbl[0] = (wchar_t)d.date[8];
+      lbl[1] = (wchar_t)d.date[9];
+      swprintf_s(stamp, L"%c%c/%c%c/%c%c%c%c", d.date[8], d.date[9], d.date[5], d.date[6], d.date[0],
+                 d.date[1], d.date[2], d.date[3]);
+    }
+    out.dayLabels.emplace_back(lbl);
+    out.stamps.emplace_back(stamp);
+  }
+  return out;
+}
+
+MultiAccountTokenSeries HistoryStore::GetMultiAccountTokenSeries(int calendarDays,
+                                                                 const std::string& activeEmail,
+                                                                 int maxAccounts) const {
+  MultiAccountTokenSeries out;
+  if (!db_ || calendarDays <= 0 || maxAccounts <= 0) return out;
+
+  const auto all = ListAccountOverviews(activeEmail);
+  if (all.empty()) return out;
+
+  const auto accounts = PickAccountsForChart(all, maxAccounts, *this, calendarDays);
+  if (accounts.empty()) return out;
+
+  const std::string refEmail =
+      !activeEmail.empty() ? activeEmail : accounts.front().email;
+  std::vector<DailyRecord> refDays = GetCalendarDays(calendarDays, refEmail);
+  for (const auto& d : refDays) {
+    out.dates.push_back(d.date);
+    std::wstring lbl;
+    if (d.date.size() >= 10)
+      lbl = std::wstring(d.date.begin() + 8, d.date.begin() + 10);
+    else
+      lbl = L"-";
+    out.dayLabels.push_back(lbl);
+  }
+
+  std::vector<std::vector<DailyRecord>> perAccount;
+  perAccount.reserve(accounts.size());
+  bool tokensOkForAll = true;
+  for (const auto& acc : accounts) {
+    auto days = GetCalendarDays(calendarDays, acc.email);
+    if (CountTokenDays(days) < std::max(6, calendarDays / 5)) tokensOkForAll = false;
+    perAccount.push_back(std::move(days));
+  }
+  out.chartAsPercent = !tokensOkForAll;
+  out.cumulative = false;
+  out.weeklyBuckets = false;
+
+  for (size_t i = 0; i < accounts.size(); ++i) {
+    out.accountEmails.push_back(accounts[i].email);
+    out.legendLabels.push_back(ShortEmailLabel(accounts[i].email));
+    const auto& days = perAccount[i];
+    if (out.chartAsPercent)
+      out.tokenValuesByAccount.push_back(CycleQuotaSeries(days));
+    else
+      out.tokenValuesByAccount.push_back(DailyTokenSeries(days));
+  }
+  return out;
 }
 
 bool HistoryStore::ExportCsv(const std::wstring& path, const std::string& email, int days) const {

@@ -14,6 +14,7 @@ struct ModelUsage {
 enum class ViewMode {
   Overview = 0,
   Statistics = 1,
+  Accounts = 2,
 };
 
 struct BillingSnapshot {
@@ -48,6 +49,7 @@ struct BillingSnapshot {
   bool singleUsagePool = false;
   std::vector<double> hourlyTokenBuckets;
   std::vector<double> minuteTokenBuckets;
+  std::vector<double> quarterHourTokenBuckets; // 12 h, pas 15 min
   std::string error;
 };
 

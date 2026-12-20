@@ -75,13 +75,11 @@ void ShowWin10Notification(int severity, const wchar_t* title, const wchar_t* bo
   NOTIFYICONDATAW nid = *gTrayRef;
   nid.cbSize = sizeof(NOTIFYICONDATAW);
   nid.uFlags = NIF_INFO;
-  // Icones systeme Win10 (info / warning / erreur) — le son vient du toast Windows
-  if (severity >= 3)
-    nid.dwInfoFlags = NIIF_ERROR | NIIF_LARGE_ICON;
-  else if (severity >= 2)
-    nid.dwInfoFlags = NIIF_WARNING | NIIF_LARGE_ICON;
-  else
-    nid.dwInfoFlags = NIIF_INFO | NIIF_LARGE_ICON;
+  // Icones systeme Win10 ; NIIF_NOSOUND : pas de bip (reglage utilisateur hors app)
+  const UINT icon =
+      severity >= 3 ? (NIIF_ERROR | NIIF_LARGE_ICON)
+                    : severity >= 2 ? (NIIF_WARNING | NIIF_LARGE_ICON) : (NIIF_INFO | NIIF_LARGE_ICON);
+  nid.dwInfoFlags = icon | NIIF_NOSOUND;
 
   wcsncpy_s(nid.szInfoTitle, title, _TRUNCATE);
   wcsncpy_s(nid.szInfo, body, _TRUNCATE);

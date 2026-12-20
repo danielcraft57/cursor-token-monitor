@@ -1,6 +1,9 @@
 #pragma once
 #include "billing.hpp"
+#include <ctime>
 #include <string>
+#include <vector>
+#include <unordered_map>
 #include <vector>
 
 struct DailyRecord {
@@ -21,6 +24,43 @@ struct DailyModelRow {
   double costCents = 0;
 };
 
+// Profil de debit 5 min calcule sur usage_ticks (~48 h), hors fenetre recente
+struct AccountOverview {
+  std::string email;
+  std::string planName;
+  double latestUsagePercent = -1;
+  double latestTokens = -1;
+  int snapshotDays = 0;
+  bool isActive = false;
+};
+
+struct MultiAccountTokenSeries {
+  std::vector<std::string> dates;
+  std::vector<std::wstring> dayLabels;
+  std::vector<std::string> accountEmails;
+  std::vector<std::wstring> legendLabels;
+  std::vector<std::vector<double>> tokenValuesByAccount; // [account][day]
+  bool chartAsPercent = false;
+  bool cumulative = false;
+  bool weeklyBuckets = false;
+};
+
+struct DailyChartSeries {
+  std::vector<double> values;
+  std::vector<std::wstring> dayLabels;
+  std::vector<std::wstring> stamps;
+  bool asPercent = true;
+};
+
+struct BurnRateProfile {
+  double median5 = -1;
+  double p75_5 = -1;
+  double p90_5 = -1;
+  double p95_5 = -1;
+  double medianPerMin = -1;
+  int sampleWindows = 0; // fenetres 5 min dans l'historique
+};
+
 class HistoryStore {
 public:
   static HistoryStore& Instance();
@@ -39,8 +79,18 @@ public:
   void RecordUsageTick(const std::string& email, double cumulativeTokens);
   std::vector<double> GetTokenBucketsFromTicks(const std::string& email, int windowMinutes,
                                                int bucketMinutes) const;
+  std::vector<double> GetTokenBucketsFromTicksWindow(const std::string& email, std::time_t windowStartUnix,
+                                                     int windowMinutes, int bucketMinutes) const;
+  BurnRateProfile GetBurnRateProfile(const std::string& email, int lookbackHours = 48) const;
+  std::vector<AccountOverview> ListAccountOverviews(const std::string& activeEmail) const;
+  MultiAccountTokenSeries GetMultiAccountTokenSeries(int calendarDays,
+                                                     const std::string& activeEmail,
+                                                     int maxAccounts = 5) const;
+  void ReconcileDailyTokensFromTicks(const std::string& email);
+  DailyChartSeries BuildDailyChartSeries(const std::vector<DailyRecord>& days) const;
 
 private:
+  std::unordered_map<std::string, double> ComputeDailyTokensFromTicks(long long accountId) const;
   HistoryStore() = default;
   ~HistoryStore();
   HistoryStore(const HistoryStore&) = delete;

@@ -14,6 +14,7 @@
 #include <thread>
 #include <string>
 #include <vector>
+#include <algorithm>
 
 namespace {
 constexpr int kCompactW = 400;
@@ -22,6 +23,12 @@ constexpr int kExpandedW = 420;
 constexpr int kExpandedH = 560;
 constexpr int kStatsW = 420;
 constexpr int kStatsH = 560;
+constexpr int kAccountsW = 440;
+constexpr int kAccountsH = 620;
+
+#ifndef NIN_BALLOONUSERCLICK
+#define NIN_BALLOONUSERCLICK (WM_USER + 5)
+#endif
 
 constexpr UINT WM_APP_BILLING_DONE = WM_APP + 1;
 constexpr UINT WM_TRAYICON = WM_APP + 2;
@@ -77,6 +84,13 @@ void EnsureTray(HWND hwnd) {
   BindTrayForNotifications(&gTray);
 }
 
+void ShowMainWindow(HWND hwnd) {
+  if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+  else ShowWindow(hwnd, SW_SHOW);
+  SetForegroundWindow(hwnd);
+  BringWindowToTop(hwnd);
+}
+
 void RemoveTray() {
   if (!gTray.cbSize) return;
   Shell_NotifyIconW(NIM_DELETE, &gTray);
@@ -96,10 +110,108 @@ static double SumLastBuckets(const std::vector<double>& v, int n) {
   return s;
 }
 
+static double SumBucketsBeforeLast(const std::vector<double>& v, int skipLast, int count) {
+  if (v.empty() || count <= 0) return 0;
+  int end = (int)v.size() - skipLast;
+  if (end <= 0) return 0;
+  int start = end - count;
+  if (start < 0) start = 0;
+  double s = 0;
+  for (int i = start; i < end; ++i) s += v[i];
+  return s;
+}
+
 static void FormatTokShort(double tokens, wchar_t* buf, size_t n) {
   if (tokens >= 1000000.0) swprintf_s(buf, n, L"%.1f M", tokens / 1000000.0);
   else if (tokens >= 1000.0) swprintf_s(buf, n, L"%.0f k", tokens / 1000.0);
   else swprintf_s(buf, n, L"%.0f", tokens);
+}
+
+static double BaselinePerMinute(const std::vector<double>& mins) {
+  if (mins.size() < 10) return 0;
+  const int end = (int)mins.size() - 5;
+  const int start = end > 15 ? end - 15 : 0;
+  double prev15 = 0;
+  for (int i = start; i < end; ++i) prev15 += mins[i];
+  return prev15 / 15.0;
+}
+
+static int MinutesAboveRhythm(const std::vector<double>& mins, double perMinBaseline, double factor) {
+  if (mins.empty()) return 0;
+  const double floor = perMinBaseline >= 500.0 ? perMinBaseline : 500.0;
+  const double thr = floor * factor;
+  int count = 0;
+  for (int i = (int)mins.size() - 1; i >= 0; --i) {
+    if (mins[i] >= thr) ++count;
+    else break;
+  }
+  return count;
+}
+
+static double ReferenceFiveMin(double prevRate5, double pace5, const BurnRateProfile& prof) {
+  double ref5 = prevRate5 > 0 ? prevRate5 : 0;
+  if (prof.median5 > 0) ref5 = std::max(ref5, prof.median5);
+  if (pace5 > 0) ref5 = std::max(ref5, pace5 * 0.55);
+  if (ref5 < 500.0 && prof.median5 > 0) ref5 = prof.median5;
+  if (ref5 < 500.0 && pace5 > 0) ref5 = pace5;
+  return ref5;
+}
+
+static int ClassifyBurnTier(double last5, double ref5, const BurnRateProfile& prof) {
+  if (last5 <= 0 || ref5 < 400.0) return 0;
+  if (prof.sampleWindows > 0 && prof.sampleWindows < 8) return 0;
+
+  const double p75 = prof.p75_5 > 0 ? prof.p75_5 : ref5 * 2.0;
+  const double p90 = prof.p90_5 > 0 ? prof.p90_5 : ref5 * 3.0;
+  const double p95 = prof.p95_5 > 0 ? prof.p95_5 : ref5 * 4.0;
+
+  int tier = 0;
+  if (last5 >= p95 * 1.15 || last5 >= ref5 * 5.0 || last5 >= p90 * 1.85)
+    tier = 3;
+  else if (last5 >= p90 * 1.25 || last5 >= ref5 * 3.5 || last5 >= p75 * 1.65)
+    tier = 2;
+
+  if (tier == 0 && prof.sampleWindows < 6) {
+    if (last5 >= ref5 * 5.5) tier = 3;
+    else if (last5 >= ref5 * 3.8) tier = 2;
+  }
+  return tier;
+}
+
+static void FormatBurnNotification(wchar_t* body, size_t bodyChars, double last5, double prevRate5,
+                                   int surgeMinutes, const BurnRateProfile& prof, double pct,
+                                   int daysRemaining) {
+  wchar_t tok[32];
+  FormatTokShort(last5, tok, 32);
+  swprintf_s(body, bodyChars, L"%s tokens en 5 min.", tok);
+
+  const size_t baseLen = wcslen(body);
+  wchar_t bit[128];
+  if (prevRate5 >= 1500.0) {
+    const double mult = last5 / prevRate5;
+    wchar_t before[32];
+    FormatTokShort(prevRate5, before, 32);
+    if (mult >= 1.35)
+      swprintf_s(bit, L" Avant : ~%s (x%.1f).", before, mult);
+    else
+      swprintf_s(bit, L" Avant : ~%s.", before);
+    if (baseLen + wcslen(bit) < bodyChars - 1) wcscat_s(body, bodyChars, bit);
+  } else if (prof.median5 > 0 && prof.sampleWindows >= 6) {
+    wchar_t med[32];
+    FormatTokShort(prof.median5, med, 32);
+    swprintf_s(bit, L" Ta moyenne : ~%s / 5 min.", med);
+    if (baseLen + wcslen(bit) < bodyChars - 1) wcscat_s(body, bodyChars, bit);
+  }
+
+  if (surgeMinutes >= 2) {
+    swprintf_s(bit, L" Ca dure depuis ~%d min.", surgeMinutes);
+    if (wcslen(body) + wcslen(bit) < bodyChars - 1) wcscat_s(body, bodyChars, bit);
+  }
+
+  if (daysRemaining > 0 && pct >= 0) {
+    swprintf_s(bit, L" Quota : %.0f%%, %d j.", pct, daysRemaining);
+    if (wcslen(body) + wcslen(bit) < bodyChars - 1) wcscat_s(body, bodyChars, bit);
+  }
 }
 
 void EvaluateUsageAlerts(AppState* state, HWND /*hwnd*/, const BillingSnapshot& snap, bool isFree) {
@@ -109,93 +221,135 @@ void EvaluateUsageAlerts(AppState* state, HWND /*hwnd*/, const BillingSnapshot& 
 
   // --- Paliers quota (une notif par palier franchi, rearmable si la conso redescend) ---
   // Free : 90 / 100
-  // Plus/Pro : 70 (info) / 80 (warn) / 90 / 100
+  // Plus/Pro : 80 (si rythme tendu) / 90 / 100
   int level = 0;
   if (pct >= 100.0) level = 100;
   else if (pct >= 90.0) level = 90;
   else if (!isFree && pct >= 80.0) level = 80;
-  else if (!isFree && pct >= 70.0) level = 70;
 
-  if (level > state->alertLevelShown) {
+  const bool tight80 =
+      !isFree && level == 80 &&
+      (state->stats.projectedEndOfCycle >= 95.0 || state->stats.daysRemaining <= 3 ||
+       state->stats.daysRemaining <= 0);
+
+  if (level > state->alertLevelShown && (level >= 90 || tight80)) {
     state->alertLevelShown = level;
     wchar_t title[72];
     wchar_t body[220];
     int sev = 1;
     if (level >= 100) {
       sev = 3;
-      wcsncpy_s(title, L"Token Monitor · quota epuise", _TRUNCATE);
-      swprintf_s(body, L"%.0f%% du forfait inclus. Passage en usage additionnel / limite.", pct);
+      wcsncpy_s(title, L"Quota atteint", _TRUNCATE);
+      swprintf_s(body, L"%.0f%% du forfait. Tu passes en usage additionnel.", pct);
     } else if (level >= 90) {
       sev = 3;
-      wcsncpy_s(title, L"Token Monitor · palier 90%", _TRUNCATE);
+      wcsncpy_s(title, L"Quota a 90%", _TRUNCATE);
       if (state->stats.daysRemaining > 0)
-        swprintf_s(body, L"%.0f%% utilises. Encore %d j sur le cycle.", pct, state->stats.daysRemaining);
+        swprintf_s(body, L"%.0f%% utilises, %d j avant la fin du cycle.", pct, state->stats.daysRemaining);
       else
-        swprintf_s(body, L"%.0f%% du quota global deja consommes.", pct);
-    } else if (level >= 80) {
+        swprintf_s(body, L"%.0f%% du quota utilises.", pct);
+    } else {
       sev = 2;
-      wcsncpy_s(title, L"Token Monitor · palier 80%", _TRUNCATE);
+      wcsncpy_s(title, L"Quota a 80%", _TRUNCATE);
       if (state->stats.projectedEndOfCycle >= 0)
-        swprintf_s(body, L"%.0f%% maintenant. Projection fin de cycle : %.0f%%.", pct,
+        swprintf_s(body, L"%.0f%% maintenant. Fin de cycle prevue autour de %.0f%%.", pct,
                    state->stats.projectedEndOfCycle);
       else
-        swprintf_s(body, L"%.0f%% du quota. Surveille le rythme.", pct);
-    } else {
-      sev = 1;
-      wcsncpy_s(title, L"Token Monitor · palier 70%", _TRUNCATE);
-      swprintf_s(body, L"%.0f%% utilises. Rien d'urgent, juste un point de passage.", pct);
+        swprintf_s(body, L"%.0f%% du quota. Le rythme accélere.", pct);
     }
     ShowWin10Notification(sev, title, body);
   }
 
-  if (pct < 70.0) state->alertLevelShown = 0;
-  else if (pct < 80.0 && state->alertLevelShown > 70) state->alertLevelShown = 70;
-  else if (pct < 90.0 && state->alertLevelShown > 80) state->alertLevelShown = 80;
+  if (pct < 78.0) state->alertLevelShown = 0;
+  else if (pct < 88.0 && state->alertLevelShown > 80) state->alertLevelShown = 80;
+  else if (pct < 98.0 && state->alertLevelShown > 90) state->alertLevelShown = 90;
   else if (pct < 100.0 && state->alertLevelShown > 90) state->alertLevelShown = 90;
 
-  // --- Paliers conso rapide (independants du %) ---
-  // Tier 1 : pic modere | Tier 2 : pic fort — cooldown 12 min, escalade possible
+  // --- Paliers conso rapide (seuils derives de usage_ticks + moyenne journaliere) ---
   const auto& mins = state->minuteTokenBuckets;
   if (mins.size() < 20) return;
 
+  BurnRateProfile prof;
+  if (!state->accountEmail.empty())
+    prof = HistoryStore::Instance().GetBurnRateProfile(state->accountEmail);
+
   const double last5 = SumLastBuckets(mins, 5);
-  double prev15 = 0;
-  {
-    const int end = (int)mins.size() - 5;
-    const int start = end > 15 ? end - 15 : 0;
-    for (int i = start; i < end; ++i) prev15 += mins[i];
-  }
-  const double prevRate5 = prev15 / 3.0;
-  int burnTier = 0;
-  if (last5 >= 250000.0 || (last5 >= 100000.0 && last5 >= prevRate5 * 5.0 && prevRate5 >= 8000.0))
-    burnTier = 2;
-  else if (last5 >= 80000.0 || (last5 >= 40000.0 && last5 >= prevRate5 * 3.0 && prevRate5 >= 5000.0))
-    burnTier = 1;
+  const double perMinBaseline = BaselinePerMinute(mins);
+  const double prevRate5 = perMinBaseline * 5.0;
+  const double pace5 =
+      state->stats.avgDailyTokens > 0 ? state->stats.avgDailyTokens / 288.0 : -1; // 24h en tranches 5 min
+  const double ref5 = ReferenceFiveMin(prevRate5, pace5, prof);
+
+  double rhythmPerMin = perMinBaseline;
+  if (prof.medianPerMin > 0) rhythmPerMin = std::max(rhythmPerMin, prof.medianPerMin);
+  const int surgeMin = MinutesAboveRhythm(mins, rhythmPerMin, 1.85);
+
+  const int burnTier = ClassifyBurnTier(last5, ref5, prof);
+
+  if (burnTier > 0 && burnTier < state->burnAlertTierShown)
+    state->burnAlertTierShown = burnTier;
 
   const ULONGLONG now = GetTickCount64();
-  const bool cooled = (now - state->lastBurnAlertAt) > 12ULL * 60ULL * 1000ULL;
-  if (burnTier > 0 && burnTier > state->burnAlertTierShown && cooled) {
+  const ULONGLONG coolMs =
+      burnTier >= 3 ? 12ULL * 60ULL * 1000ULL : 25ULL * 60ULL * 1000ULL;
+  const bool cooled = (now - state->lastBurnAlertAt) > coolMs;
+  const bool sustained = burnTier >= 3 ? surgeMin >= 4 : (surgeMin >= 7 && last5 >= ref5 * 3.2);
+  if (burnTier >= 2 && sustained && burnTier > state->burnAlertTierShown && cooled) {
     state->lastBurnAlertAt = now;
     state->burnAlertTierShown = burnTier;
-    wchar_t tok[32];
-    FormatTokShort(last5, tok, 32);
-    wchar_t title[72];
-    wchar_t body[220];
-    if (burnTier >= 2) {
-      wcsncpy_s(title, L"Token Monitor · conso tres rapide", _TRUNCATE);
-      swprintf_s(body, L"%s tokens en 5 min. Pic net — verifie le modele / les agents.", tok);
-      ShowWin10Notification(3, title, body);
+    wchar_t title[64];
+    wchar_t body[256];
+    int sev = 2;
+    if (burnTier >= 3) {
+      sev = 3;
+      wcsncpy_s(title, L"Pic de consommation", _TRUNCATE);
     } else {
-      wcsncpy_s(title, L"Token Monitor · conso acceleree", _TRUNCATE);
-      if (state->stats.daysRemaining > 0)
-        swprintf_s(body, L"%s tokens en 5 min. Quota a %.0f%%, %d j restants.", tok, pct,
-                   state->stats.daysRemaining);
-      else
-        swprintf_s(body, L"%s tokens en 5 min. Au-dessus de ton rythme habituel.", tok);
+      wcsncpy_s(title, L"Conso en hausse", _TRUNCATE);
+    }
+    const int daysRem = state->stats.daysRemaining;
+    FormatBurnNotification(body, 256, last5, prevRate5, surgeMin, prof, pct, daysRem);
+    ShowWin10Notification(sev, title, body);
+  }
+  double calm5 = ref5 * 0.82;
+  if (prof.median5 > 0) calm5 = std::min(calm5, prof.median5 * 1.15);
+  if (calm5 < 2000.0) calm5 = 2000.0;
+  if (burnTier == 0 && last5 < calm5) state->burnAlertTierShown = 0;
+
+  // Creneau 30 / 60 min nettement au-dessus du creneau precedent (tokens)
+  if (mins.size() >= 75) {
+    const double last30 = SumLastBuckets(mins, 30);
+    const double prev30 = SumBucketsBeforeLast(mins, 30, 30);
+    const double last60 = SumLastBuckets(mins, 60);
+    const double prev60 = SumBucketsBeforeLast(mins, 60, 60);
+    const double pace30 = pace5 > 0 ? pace5 * 6.0 : -1;
+    const double ref30 = std::max({prev30, pace30 > 0 ? pace30 * 0.65 : 0.0, 12000.0});
+    const double ref60 = std::max({prev60, pace30 > 0 ? pace30 * 1.2 : 0.0, 22000.0});
+
+    int gapHit = 0;
+    if (last30 >= ref30 * 2.8 && last30 >= 20000.0 && last30 >= prev30 * 2.2 + 8000.0) gapHit = 30;
+    else if (last60 >= ref60 * 2.5 && last60 >= 40000.0 && last60 >= prev60 * 2.0 + 15000.0) gapHit = 60;
+
+    const ULONGLONG gapCooled = (now - state->lastGapAlertAt) > 20ULL * 60ULL * 1000ULL;
+    if (gapHit > 0 && gapHit > state->gapWindowNotified && gapCooled) {
+      state->lastGapAlertAt = now;
+      state->gapWindowNotified = gapHit;
+      wchar_t title[56];
+      wchar_t body[200];
+      wchar_t tok[32];
+      FormatTokShort(gapHit == 30 ? last30 : last60, tok, 32);
+      swprintf_s(title, L"Gros ecart sur %d min", gapHit);
+      wchar_t before[32];
+      FormatTokShort(gapHit == 30 ? prev30 : prev60, before, 32);
+      swprintf_s(body, L"%s tokens contre ~%s juste avant.", tok, before);
+      if (pct >= 0) {
+        wchar_t extra[48];
+        swprintf_s(extra, L" Quota %.0f%%.", pct);
+        wcscat_s(body, extra);
+      }
       ShowWin10Notification(2, title, body);
     }
+    if (gapHit == 0 && last30 < ref30 * 1.1) state->gapWindowNotified = 0;
   }
-  if (burnTier == 0 && last5 < 20000.0) state->burnAlertTierShown = 0;
 }
 
 void ShowTrayMenu(HWND hwnd) {
@@ -215,7 +369,7 @@ void ShowTrayMenu(HWND hwnd) {
   AppendMenuW(menu, classicFlags, ID_TRAY_CLASSIC, L"Cadre Windows classique");
 
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-  AppendMenuW(menu, MF_STRING, ID_TRAY_STATS, L"Statistiques");
+  AppendMenuW(menu, MF_STRING, ID_TRAY_STATS, L"Historique");
   AppendMenuW(menu, MF_STRING, ID_TRAY_EXPORT, L"Exporter historique (CSV)");
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(menu, MF_STRING, ID_TRAY_QUIT, L"Quitter");
@@ -305,9 +459,11 @@ void RefreshBillingAsync(AppState* state) {
       if (!state->historySynced || HistoryStore::Instance().NeedsHistorySync(token.email, 7)) {
         auto daily = FetchDailyUsageHistory(token.token, 30);
         HistoryStore::Instance().UpsertDailyBatch(daily, token.email);
+        HistoryStore::Instance().ReconcileDailyTokensFromTicks(token.email);
         state->historySynced = true;
       }
       snap.hourlyTokenBuckets = FetchTokenTimeBuckets(token.token, 24 * 60, 60);
+      snap.quarterHourTokenBuckets = FetchTokenTimeBuckets(token.token, 12 * 60, 15);
       // Base fine 1 min sur 3 h : le rendu adapte le pas (1/5/15/30) selon l'inactivite
       snap.minuteTokenBuckets = FetchTokenTimeBuckets(token.token, 180, 1);
       auto sumBuckets = [](const std::vector<double>& v) {
@@ -318,6 +474,9 @@ void RefreshBillingAsync(AppState* state) {
       if (sumBuckets(snap.hourlyTokenBuckets) <= 0)
         snap.hourlyTokenBuckets =
             HistoryStore::Instance().GetTokenBucketsFromTicks(token.email, 24 * 60, 60);
+      if (sumBuckets(snap.quarterHourTokenBuckets) <= 0)
+        snap.quarterHourTokenBuckets =
+            HistoryStore::Instance().GetTokenBucketsFromTicks(token.email, 12 * 60, 15);
       if (sumBuckets(snap.minuteTokenBuckets) <= 0)
         snap.minuteTokenBuckets =
             HistoryStore::Instance().GetTokenBucketsFromTicks(token.email, 180, 1);
@@ -395,6 +554,7 @@ LRESULT CALLBACK AppWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           auto records = HistoryStore::Instance().GetCalendarDays(30, state->accountEmail);
           state->stats = ComputeStats(records, *snap);
           state->hourlyTokenBuckets = std::move(snap->hourlyTokenBuckets);
+          state->quarterHourTokenBuckets = std::move(snap->quarterHourTokenBuckets);
           state->minuteTokenBuckets = std::move(snap->minuteTokenBuckets);
           EvaluateUsageAlerts(state, hwnd, state->snapshot, isFree);
         }
@@ -492,12 +652,16 @@ LRESULT CALLBACK AppWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       }
       int tab = HitTestTab(ww, pt.x, pt.y);
       if (tab >= 0) {
-        state->viewMode = tab == 0 ? ViewMode::Overview : ViewMode::Statistics;
+        if (tab == 0) state->viewMode = ViewMode::Overview;
+        else if (tab == 1) state->viewMode = ViewMode::Statistics;
+        else state->viewMode = ViewMode::Accounts;
         if (tab != 0) state->expanded = true;
         if (tab == 1) {
           auto records = HistoryStore::Instance().GetCalendarDays(30, state->accountEmail);
           state->stats = ComputeStats(records, state->snapshot);
           if (!state->userSized) PositionTopRight(hwnd, kStatsW, kStatsH);
+        } else if (tab == 2) {
+          if (!state->userSized) PositionTopRight(hwnd, kAccountsW, kAccountsH);
         } else if (!state->userSized) {
           PositionTopRight(hwnd, state->expanded ? kExpandedW : kCompactW,
                            state->expanded ? kExpandedH : kCompactH);
@@ -572,6 +736,8 @@ LRESULT CALLBACK AppWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       UINT trayEvent = LOWORD(lParam);
       if (trayEvent == WM_CONTEXTMENU || trayEvent == WM_RBUTTONUP || trayEvent == WM_RBUTTONDOWN) {
         ShowTrayMenu(hwnd);
+      } else if (trayEvent == NIN_BALLOONUSERCLICK) {
+        ShowMainWindow(hwnd);
       } else if (trayEvent == NIN_SELECT || trayEvent == NIN_KEYSELECT ||
                  trayEvent == WM_LBUTTONUP || trayEvent == WM_LBUTTONDBLCLK) {
         if (IsIconic(hwnd)) {
@@ -580,8 +746,7 @@ LRESULT CALLBACK AppWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         } else if (IsWindowVisible(hwnd)) {
           ShowWindow(hwnd, SW_MINIMIZE);
         } else {
-          ShowWindow(hwnd, SW_SHOW);
-          SetForegroundWindow(hwnd);
+          ShowMainWindow(hwnd);
         }
       }
       return 0;

@@ -38,7 +38,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
       nullptr, nullptr, hInstance, &state);
 
   // Soft opacity / per-pixel friendly layered window
-  SetLayeredWindowAttributes(hwnd, 0, 245, LWA_ALPHA);
+  SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
 
   ShowWindow(hwnd, nCmdShow);
   UpdateWindow(hwnd);

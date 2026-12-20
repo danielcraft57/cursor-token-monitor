@@ -11,7 +11,15 @@ struct ChartHoverPoint {
   double value = 0;
   bool asPercent = false;
   std::wstring xLabel;
-  std::wstring stamp; // horodate complete pour la bulle
+  std::wstring stamp; // date lisible (jour)
+  std::wstring detail; // compte + courte explication
+  std::vector<std::wstring> accountLines; // multi-comptes (meme abscisse)
+  std::vector<float> markerYs;            // y par compte (survol multi)
+  std::vector<UINT32> markerColors;       // ARGB GDI+
+  float crossY0 = 0;
+  float crossY1 = 0;
+  float tipMinY = 0; // ne pas recouvrir le titre au-dessus du graphique
+  float hitHalfWidth = 0; // >0 = survol par bande verticale (historique)
 };
 
 struct AppState {
@@ -39,6 +47,7 @@ struct AppState {
   UINT_PTR timerId = 1;
   std::vector<double> hourlyTokenBuckets;   // ex. 24 x 1h
   std::vector<double> minuteTokenBuckets; // 1 min sur ~3 h (pas adapte a l'affichage)
+  std::vector<double> quarterHourTokenBuckets; // 48 x 15 min sur 12 h
   // Survol graphiques
   std::vector<ChartHoverPoint> chartHits;
   std::vector<RECT> chartAreas;
@@ -47,14 +56,16 @@ struct AppState {
   int mouseY = -1;
   bool mouseTracked = false;
   ULONGLONG lastBurnAlertAt = 0;
-  int burnAlertTierShown = 0; // 0, 1=modere, 2=fort
+  int burnAlertTierShown = 0; // 0, 1=hausse, 2=acceleree, 3=pic
+  ULONGLONG lastGapAlertAt = 0;
+  int gapWindowNotified = 0; // 0, 30, 60
 };
 
 void PositionTopRight(HWND hwnd, int width = -1, int height = -1);
 void PaintWidget(HWND hwnd, HDC hdc, AppState& state);
 bool HitTestCloseButton(int windowW, int x, int y);
 bool HitTestMinimizeButton(int windowW, int x, int y);
-int HitTestTab(int windowW, int x, int y); // -1 none, 0=Global 1=Stats
+int HitTestTab(int windowW, int x, int y); // -1 none, 0=Actuel 1=Historique 2=Comptes
 int HitTestChartPoint(const AppState& state, int x, int y);
 bool PointInChartArea(const AppState& state, int x, int y);
 void RefreshBillingAsync(AppState* state);

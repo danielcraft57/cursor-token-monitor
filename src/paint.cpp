@@ -1,4 +1,5 @@
 #include "app_window.hpp"
+#include "history.hpp"
 #include "stats.hpp"
 #include <gdiplus.h>
 #include <string>
@@ -183,6 +184,53 @@ static REAL DrawMetricRow(Graphics& g, REAL x, REAL y, REAL width, const wchar_t
   return y + rowH + 5;
 }
 
+static std::wstring IsoToDisplayStamp(const std::string& iso) {
+  if (iso.size() < 10) return {};
+  int y = 0, m = 0, d = 0;
+  if (sscanf_s(iso.c_str(), "%d-%d-%d", &y, &m, &d) != 3) return {};
+  wchar_t buf[24];
+  swprintf_s(buf, L"%02d/%02d/%04d", d, m, y);
+  return buf;
+}
+
+static void FormatHoverValueLine(const ChartHoverPoint& hp, wchar_t* buf, size_t n) {
+  if (hp.asPercent) {
+    swprintf_s(buf, n, L"%.0f %% du quota", hp.value);
+    return;
+  }
+  if (hp.value >= 1000000.0) swprintf_s(buf, n, L"%.1f M tokens", hp.value / 1000000.0);
+  else if (hp.value >= 1000.0) swprintf_s(buf, n, L"%.0f k tokens", hp.value / 1000.0);
+  else swprintf_s(buf, n, L"%.0f tokens", hp.value);
+}
+
+static void FormatHoverMetric(bool asPercent, double v, wchar_t* buf, size_t n) {
+  if (asPercent) swprintf_s(buf, n, L"%.0f %%", v);
+  else if (v >= 1000000.0) swprintf_s(buf, n, L"%.1f M", v / 1000000.0);
+  else if (v >= 1000.0) swprintf_s(buf, n, L"%.0f k", v / 1000.0);
+  else swprintf_s(buf, n, L"%.0f", v);
+}
+
+static Color ColorFromArgb(UINT32 argb) {
+  return Color((BYTE)((argb >> 24) & 0xff), (BYTE)((argb >> 16) & 0xff), (BYTE)((argb >> 8) & 0xff),
+               (BYTE)(argb & 0xff));
+}
+
+static UINT32 ToArgb(const Color& c) {
+  return ((UINT32)c.GetA() << 24) | ((UINT32)c.GetR() << 16) | ((UINT32)c.GetG() << 8) | (UINT32)c.GetB();
+}
+
+static void DrawStepSeries(Graphics& g, const std::vector<PointF>& pts, const std::vector<bool>& ok, const Pen& pen) {
+  const int n = (int)pts.size();
+  for (int i = 0; i + 1 < n; ++i) {
+    if (!ok[(size_t)i] || !ok[(size_t)i + 1]) continue;
+    const PointF& a = pts[(size_t)i];
+    const PointF& b = pts[(size_t)i + 1];
+    const PointF mid(b.X, a.Y);
+    g.DrawLine(&pen, a, mid);
+    g.DrawLine(&pen, mid, b);
+  }
+}
+
 static void FormatAxisValue(double v, bool asPercent, wchar_t* buf, size_t n) {
   if (asPercent) {
     if (v >= 10.0 || v == 0.0) swprintf_s(buf, n, L"%.0f%%", v);
@@ -249,12 +297,17 @@ static AdaptiveRealtime BuildAdaptiveRealtime(const std::vector<double>& perMinu
 static void DrawLineSeriesChart(Graphics& g, REAL x, REAL y, REAL w, REAL h, const std::vector<double>& values,
                                 Font& tiny, SolidBrush& muted, const std::vector<std::wstring>* pointLabels,
                                 bool asPercent, AppState* state,
-                                const std::vector<std::wstring>* stamps = nullptr) {
-  const REAL yAxisW = 44;
-  const REAL padR = 8;
-  const REAL padTop = 8;
-  const REAL labelBand = 17;
-  DrawRoundRect(g, RectF(x, y, w, h), 10, Color(24, 255, 255, 255), Color(42, 255, 255, 255));
+                                const std::vector<std::wstring>* stamps = nullptr, bool allowGaps = false,
+                                bool hoverByColumn = false) {
+  auto drawable = [&](double v) { return allowGaps ? v >= 0 : true; };
+  const REAL yAxisW = 40;
+  const REAL padR = 10;
+  const REAL padTop = 10;
+  const REAL labelBand = 16;
+  SolidBrush panel(Color(255, 12, 16, 24));
+  g.FillRectangle(&panel, RectF(x, y, w, h));
+  Pen panelStroke(Color(50, 148, 163, 184), 1.0f);
+  g.DrawRectangle(&panelStroke, RectF(x + 0.5f, y + 0.5f, w - 1, h - 1));
 
   if (state) {
     RECT area{(LONG)x, (LONG)y, (LONG)(x + w), (LONG)(y + h)};
@@ -270,12 +323,13 @@ static void DrawLineSeriesChart(Graphics& g, REAL x, REAL y, REAL w, REAL h, con
   }
 
   double maxVal = 0;
-  for (double v : values) maxVal = std::max(maxVal, v);
+  for (double v : values) {
+    if (!drawable(v)) continue;
+    maxVal = std::max(maxVal, v);
+  }
   if (maxVal < 0.01) maxVal = asPercent ? 1.0 : 1.0;
-  // Echelle un peu au-dessus du max pour respirer
   double axisMax = maxVal * 1.08;
-  if (asPercent && axisMax < 5) axisMax = 5;
-  if (asPercent && axisMax > 100 && maxVal <= 100) axisMax = 100;
+  if (asPercent) axisMax = 100.0;
 
   const REAL plotX = x + yAxisW;
   const REAL plotW = std::max(20.0f, w - yAxisW - padR);
@@ -283,8 +337,7 @@ static void DrawLineSeriesChart(Graphics& g, REAL x, REAL y, REAL w, REAL h, con
   const REAL plotH = std::max(14.0f, h - padTop - labelBand - 2);
   const int n = (int)values.size();
 
-  // Grille + ordonnees
-  Pen grid(Color(28, 148, 163, 184), 1.0f);
+  Pen grid(Color(36, 100, 116, 139), 1.0f);
   StringFormat yFmt;
   yFmt.SetAlignment(StringAlignmentFar);
   yFmt.SetLineAlignment(StringAlignmentCenter);
@@ -298,89 +351,318 @@ static void DrawLineSeriesChart(Graphics& g, REAL x, REAL y, REAL w, REAL h, con
   }
 
   std::vector<PointF> pts((size_t)n);
+  std::vector<bool> ok((size_t)n);
   for (int i = 0; i < n; ++i) {
+    ok[i] = drawable(values[i]);
     REAL t = n == 1 ? 0.5f : (REAL)i / (REAL)(n - 1);
     REAL fx = plotX + t * plotW;
-    REAL ratio = (REAL)(values[i] / axisMax);
+    const double v = ok[i] ? values[i] : 0;
+    REAL ratio = (REAL)(v / axisMax);
     pts[i] = PointF(fx, plotY + plotH - ratio * plotH);
   }
 
-  if (n >= 2) {
-    GraphicsPath area;
-    area.StartFigure();
-    area.AddLine(pts[0].X, plotY + plotH, pts[0].X, pts[0].Y);
-    for (int i = 1; i < n; ++i) area.AddLine(pts[i - 1].X, pts[i - 1].Y, pts[i].X, pts[i].Y);
-    area.AddLine(pts[n - 1].X, pts[n - 1].Y, pts[n - 1].X, plotY + plotH);
-    area.CloseFigure();
-    SolidBrush fill(Color(36, 16, 185, 129));
-    g.FillPath(&fill, &area);
+  const Color lineColor = Color(255, 52, 211, 153);
+  auto strokeConnected = [&](int a, int b) { return a >= 0 && b < n && ok[a] && ok[b]; };
+  for (int i = 0; i < n;) {
+    while (i < n && !ok[i]) ++i;
+    if (i >= n) break;
+    int j = i;
+    while (j + 1 < n && strokeConnected(j, j + 1)) ++j;
+    if (j > i) {
+      GraphicsPath area;
+      area.StartFigure();
+      area.AddLine(pts[i].X, plotY + plotH, pts[i].X, pts[i].Y);
+      for (int k = i + 1; k <= j; ++k) area.AddLine(pts[k - 1].X, pts[k - 1].Y, pts[k].X, pts[k].Y);
+      area.AddLine(pts[j].X, pts[j].Y, pts[j].X, plotY + plotH);
+      area.CloseFigure();
+      SolidBrush fill(Color(48, 16, 185, 129));
+      g.FillPath(&fill, &area);
+    }
+    i = j + 1;
   }
 
-  for (int i = 1; i < n; ++i) {
-    int lvl = (int)(std::min(9.0, (values[i] / maxVal) * 9.0));
-    Pen pen(UsageColorLevel(lvl), 2.4f);
-    pen.SetStartCap(LineCapRound);
-    pen.SetEndCap(LineCapRound);
-    pen.SetLineJoin(LineJoinRound);
-    g.DrawLine(&pen, pts[i - 1], pts[i]);
+  Pen pen(lineColor, 2.0f);
+  pen.SetStartCap(LineCapRound);
+  pen.SetEndCap(LineCapRound);
+  pen.SetLineJoin(LineJoinRound);
+  if (asPercent && allowGaps)
+    DrawStepSeries(g, pts, ok, pen);
+  else {
+    for (int i = 1; i < n; ++i) {
+      if (!ok[i - 1] || !ok[i]) continue;
+      g.DrawLine(&pen, pts[i - 1], pts[i]);
+    }
   }
 
+  SolidBrush dot(lineColor);
+  SolidBrush tip(Color(255, 248, 250, 252));
   for (int i = 0; i < n; ++i) {
-    int lvl = (int)(std::min(9.0, (values[i] / std::max(maxVal, 0.01)) * 9.0));
-    SolidBrush dot(UsageColorLevel(lvl));
-    g.FillEllipse(&dot, RectF(pts[i].X - 3.5f, pts[i].Y - 3.5f, 7, 7));
-    if (state) {
+    if (!ok[i]) continue;
+    const bool edge = i == 0 || i == n - 1 || (i > 0 && !ok[i - 1]) || (i + 1 < n && !ok[i + 1]);
+    if (edge || n <= 16) {
+      g.FillEllipse(&dot, RectF(pts[i].X - 2.5f, pts[i].Y - 2.5f, 5, 5));
+      if (edge) g.FillEllipse(&tip, RectF(pts[i].X - 1.2f, pts[i].Y - 1.2f, 2.4f, 2.4f));
+    }
+  }
+
+  if (state) {
+    REAL colHalf = 12.0f;
+    if (n > 1) {
+      colHalf = plotW / (REAL)(n - 1) * 0.5f;
+      if (colHalf < 8.0f) colHalf = 8.0f;
+      if (colHalf > 26.0f) colHalf = 26.0f;
+    } else {
+      colHalf = plotW * 0.35f;
+    }
+    for (int i = 0; i < n; ++i) {
+      if (!ok[i]) continue;
       ChartHoverPoint hp;
       hp.x = pts[i].X;
       hp.y = pts[i].Y;
       hp.value = values[i];
       hp.asPercent = asPercent;
       if (pointLabels && i < (int)pointLabels->size()) hp.xLabel = (*pointLabels)[i];
-      if (stamps && i < (int)stamps->size()) hp.stamp = (*stamps)[i];
-      else if (!hp.xLabel.empty()) hp.stamp = hp.xLabel;
+      if (stamps && i < (int)stamps->size() && !(*stamps)[i].empty())
+        hp.stamp = (*stamps)[i];
+      else if (!hp.xLabel.empty())
+        hp.stamp = hp.xLabel;
+      hp.detail = asPercent ? L"Quota du cycle" : L"Tokens du jour";
+      if (hoverByColumn) {
+        hp.hitHalfWidth = colHalf;
+        hp.crossY0 = plotY;
+        hp.crossY1 = plotY + plotH;
+        hp.tipMinY = y + 2;
+        hp.markerYs.push_back(pts[i].Y);
+        hp.markerColors.push_back(ToArgb(lineColor));
+      }
       state->chartHits.push_back(std::move(hp));
     }
   }
 
-  const int step = n > 16 ? 3 : (n > 10 ? 2 : 1);
   StringFormat fmt;
   fmt.SetAlignment(StringAlignmentCenter);
   fmt.SetLineAlignment(StringAlignmentNear);
+  const int maxLabels = std::max(4, (int)(plotW / 42.0f));
+  const int step = std::max(1, (n + maxLabels - 1) / maxLabels);
   auto drawX = [&](int i) {
     wchar_t lbl[12];
     if (pointLabels && i < (int)pointLabels->size() && !(*pointLabels)[i].empty())
       wcsncpy_s(lbl, (*pointLabels)[i].c_str(), _TRUNCATE);
     else
       swprintf_s(lbl, L"%d", i + 1);
-    g.DrawString(lbl, -1, &tiny, RectF(pts[i].X - 14, y + h - labelBand, 28, labelBand), &fmt, &muted);
+    g.DrawString(lbl, -1, &tiny, RectF(pts[i].X - 12, y + h - labelBand, 24, labelBand), &fmt, &muted);
   };
   for (int i = 0; i < n; i += step) drawX(i);
   if (n > 1 && (n - 1) % step != 0) drawX(n - 1);
 }
 
-static void DrawDailyLineChart(Graphics& g, REAL x, REAL y, REAL w, REAL h, const std::vector<DailyRecord>& days,
-                               Font& tiny, SolidBrush& muted, AppState* state) {
-  // Toujours la somme des tokens du jour (pas le % quota)
-  std::vector<double> values;
-  std::vector<std::wstring> labels;
-  std::vector<std::wstring> stamps;
-  values.reserve(days.size());
-  labels.reserve(days.size());
-  stamps.reserve(days.size());
-  for (const auto& d : days) {
-    values.push_back(d.totalTokens > 0 ? d.totalTokens : 0);
-    wchar_t lbl[8] = {};
-    wchar_t stamp[32] = {};
-    if (d.date.size() >= 10) {
-      lbl[0] = (wchar_t)d.date[8];
-      lbl[1] = (wchar_t)d.date[9];
-      swprintf_s(stamp, L"%c%c/%c%c/%c%c%c%c", d.date[8], d.date[9], d.date[5], d.date[6], d.date[0],
-                 d.date[1], d.date[2], d.date[3]);
-    }
-    labels.push_back(lbl);
-    stamps.push_back(stamp);
+static void DrawMultiLineSeriesChart(Graphics& g, REAL x, REAL y, REAL w, REAL h,
+                                     const std::vector<std::wstring>& dayLabels,
+                                     const std::vector<std::vector<double>>& series,
+                                     const std::vector<std::wstring>& legend, const Color* colors,
+                                     int colorCount, Font& tiny, SolidBrush& muted, AppState* state,
+                                     bool asPercent, const std::vector<std::string>* isoDates,
+                                     bool breakOnCycleReset) {
+  const REAL yAxisW = 40;
+  const REAL padR = 10;
+  const REAL labelBand = 16;
+  const int seriesCount = (int)series.size();
+  const int n = seriesCount > 0 ? (int)series[0].size() : 0;
+  const int legendRows = (seriesCount + 1) / 2;
+  const REAL legBand = seriesCount > 0 ? (REAL)(legendRows * 14 + 4) : 0;
+  const REAL padTop = 10;
+  SolidBrush panel(Color(255, 12, 16, 24));
+  g.FillRectangle(&panel, RectF(x, y, w, h));
+  Pen panelStroke(Color(50, 148, 163, 184), 1.0f);
+  g.DrawRectangle(&panelStroke, RectF(x + 0.5f, y + 0.5f, w - 1, h - 1));
+
+  if (state) {
+    RECT area{(LONG)x, (LONG)y, (LONG)(x + w), (LONG)(y + h)};
+    state->chartAreas.push_back(area);
   }
-  DrawLineSeriesChart(g, x, y, w, h, values, tiny, muted, &labels, false, state, &stamps);
+
+  if (seriesCount == 0 || n == 0) {
+    StringFormat center;
+    center.SetAlignment(StringAlignmentCenter);
+    center.SetLineAlignment(StringAlignmentCenter);
+    g.DrawString(L"Pas encore assez d'historique", -1, &tiny, RectF(x, y, w, h), &center, &muted);
+    return;
+  }
+
+  double maxVal = 0;
+  for (const auto& s : series)
+    for (double v : s)
+      if (v >= 0) maxVal = std::max(maxVal, v);
+  if (maxVal < 0.01) {
+    StringFormat center;
+    center.SetAlignment(StringAlignmentCenter);
+    center.SetLineAlignment(StringAlignmentCenter);
+    g.DrawString(L"Pas de courbe sur cette periode", -1, &tiny, RectF(x, y, w, h), &center, &muted);
+    return;
+  }
+  double axisMax = maxVal * 1.08;
+  if (asPercent) axisMax = 100.0;
+
+  const REAL plotX = x + yAxisW;
+  const REAL plotW = std::max(20.0f, w - yAxisW - padR);
+  const REAL plotY = y + padTop;
+  const REAL plotH = std::max(14.0f, h - padTop - labelBand - legBand - 4);
+
+  Pen grid(Color(36, 100, 116, 139), 1.0f);
+  StringFormat yFmt;
+  yFmt.SetAlignment(StringAlignmentFar);
+  yFmt.SetLineAlignment(StringAlignmentCenter);
+  for (int tick = 0; tick <= 2; ++tick) {
+    double frac = tick / 2.0;
+    REAL gy = plotY + plotH - (REAL)frac * plotH;
+    g.DrawLine(&grid, plotX, gy, plotX + plotW, gy);
+    wchar_t ylbl[24];
+    FormatAxisValue(axisMax * frac, asPercent, ylbl, 24);
+    g.DrawString(ylbl, -1, &tiny, RectF(x + 2, gy - 8, yAxisW - 6, 16), &yFmt, &muted);
+  }
+
+  (void)breakOnCycleReset;
+
+  std::vector<std::vector<PointF>> allPts((size_t)seriesCount);
+  std::vector<std::vector<bool>> allOk((size_t)seriesCount);
+
+  for (int s = 0; s < seriesCount; ++s) {
+    const auto& values = series[s];
+    if ((int)values.size() != n) continue;
+    Color c = colors[s % colorCount];
+    Pen pen(c, 2.0f);
+    pen.SetStartCap(LineCapRound);
+    pen.SetEndCap(LineCapRound);
+    pen.SetLineJoin(LineJoinRound);
+
+    allPts[(size_t)s].assign((size_t)n, PointF());
+    allOk[(size_t)s].assign((size_t)n, false);
+    auto& pts = allPts[(size_t)s];
+    auto& ok = allOk[(size_t)s];
+    for (int i = 0; i < n; ++i) {
+      ok[i] = values[i] >= 0;
+      REAL t = n == 1 ? 0.5f : (REAL)i / (REAL)(n - 1);
+      REAL fx = plotX + t * plotW;
+      REAL ratio = ok[i] ? (REAL)(values[i] / axisMax) : 0;
+      pts[i] = PointF(fx, plotY + plotH - ratio * plotH);
+    }
+    if (asPercent)
+      DrawStepSeries(g, pts, ok, pen);
+    else {
+      for (int i = 1; i < n; ++i) {
+        if (!ok[i - 1] || !ok[i]) continue;
+        g.DrawLine(&pen, pts[i - 1], pts[i]);
+      }
+    }
+    SolidBrush dotBrush(c);
+    for (int i = 0; i < n; ++i) {
+      if (!ok[i]) continue;
+      const bool edge = i == 0 || i == n - 1 || (i > 0 && !ok[i - 1]) || (i + 1 < n && !ok[i + 1]);
+      if (!edge && n > 18 && i % 3 != 0) continue;
+      g.FillEllipse(&dotBrush, RectF(pts[i].X - 2.2f, pts[i].Y - 2.2f, 4.4f, 4.4f));
+    }
+  }
+
+  if (state && seriesCount > 0) {
+    for (int i = 0; i < n; ++i) {
+      ChartHoverPoint hp;
+      hp.asPercent = asPercent;
+      hp.crossY0 = plotY;
+      hp.crossY1 = plotY + plotH;
+      hp.tipMinY = y + 2;
+      REAL colHalf = 12.0f;
+      if (n > 1) {
+        colHalf = plotW / (REAL)(n - 1) * 0.5f;
+        if (colHalf < 8.0f) colHalf = 8.0f;
+        if (colHalf > 26.0f) colHalf = 26.0f;
+      } else {
+        colHalf = plotW * 0.35f;
+      }
+      hp.hitHalfWidth = colHalf;
+      REAL sumY = 0;
+      int count = 0;
+      double soloValue = -1;
+      for (int s = 0; s < seriesCount; ++s) {
+        if ((int)allPts[(size_t)s].size() != n || !allOk[(size_t)s][(size_t)i]) continue;
+        const auto& values = series[s];
+        if ((int)values.size() != n) continue;
+        if (count == 0) hp.x = allPts[(size_t)s][(size_t)i].X;
+        const float py = allPts[(size_t)s][(size_t)i].Y;
+        sumY += py;
+        soloValue = values[i];
+        ++count;
+        Color c = colors[s % colorCount];
+        hp.markerYs.push_back(py);
+        hp.markerColors.push_back(ToArgb(c));
+        const std::wstring& who = s < (int)legend.size() ? legend[s] : L"Compte";
+        std::wstring label = who.size() > 22 ? who.substr(0, 20) + L"…" : who;
+        wchar_t metric[40];
+        FormatHoverMetric(asPercent, values[i], metric, 40);
+        wchar_t row[96];
+        swprintf_s(row, L"%s  %s", label.c_str(), metric);
+        hp.accountLines.emplace_back(row);
+      }
+      if (count == 0) continue;
+      hp.y = sumY / (REAL)count;
+      if (i < (int)dayLabels.size()) hp.xLabel = dayLabels[i];
+      if (isoDates && i < (int)isoDates->size()) {
+        const std::wstring ds = IsoToDisplayStamp((*isoDates)[i]);
+        if (!ds.empty()) hp.stamp = ds;
+      } else if (!hp.xLabel.empty()) {
+        hp.stamp = hp.xLabel;
+      }
+      hp.value = soloValue;
+      state->chartHits.push_back(std::move(hp));
+    }
+  }
+
+  const int maxLabels = std::max(4, (int)(plotW / 42.0f));
+  const int step = std::max(1, (n + maxLabels - 1) / maxLabels);
+  StringFormat fmt;
+  fmt.SetAlignment(StringAlignmentCenter);
+  fmt.SetLineAlignment(StringAlignmentNear);
+  auto drawX = [&](int i) {
+    wchar_t lbl[12];
+    if (i < (int)dayLabels.size() && !dayLabels[i].empty())
+      wcsncpy_s(lbl, dayLabels[i].c_str(), _TRUNCATE);
+    else
+      swprintf_s(lbl, L"%d", i + 1);
+    REAL t = n == 1 ? 0.5f : (REAL)i / (REAL)(n - 1);
+    REAL fx = plotX + t * plotW;
+    g.DrawString(lbl, -1, &tiny, RectF(fx - 12, y + h - labelBand - legBand, 24, labelBand), &fmt, &muted);
+  };
+  for (int i = 0; i < n; i += step) drawX(i);
+  if (n > 1 && (n - 1) % step != 0) drawX(n - 1);
+
+  REAL legY = y + h - legBand + 2;
+  const REAL colW = (w - 16) / 2.0f;
+  for (int s = 0; s < seriesCount && s < (int)legend.size(); ++s) {
+    Color c = colors[s % colorCount];
+    SolidBrush b(c);
+    const int col = s % 2;
+    const int row = s / 2;
+    REAL lx = x + 8 + col * colW;
+    REAL ly = legY + row * 14;
+    g.FillRectangle(&b, RectF(lx, ly + 5, 14, 3));
+    std::wstring name = legend[s];
+    if (name.size() > 18) name = name.substr(0, 16) + L"…";
+    g.DrawString(name.c_str(), -1, &tiny, PointF(lx + 18, ly), &muted);
+  }
+}
+
+static bool DaysHaveTokenTotals(const std::vector<DailyRecord>& days) {
+  for (const auto& d : days)
+    if (d.totalTokens > 0) return true;
+  return false;
+}
+
+static void DrawDailyHistoryChart(Graphics& g, REAL x, REAL y, REAL w, REAL h,
+                                  const std::vector<DailyRecord>& days, Font& tiny, SolidBrush& muted,
+                                  AppState* state) {
+  if (days.empty()) return;
+  auto series = HistoryStore::Instance().BuildDailyChartSeries(days);
+  DrawLineSeriesChart(g, x, y, w, h, series.values, tiny, muted, &series.dayLabels, series.asPercent, state,
+                      &series.stamps, series.asPercent, true);
 }
 
 static void DrawBucketLineChart(Graphics& g, REAL x, REAL y, REAL w, REAL h, const std::vector<double>& buckets,
@@ -400,6 +682,10 @@ static void DrawBucketLineChart(Graphics& g, REAL x, REAL y, REAL w, REAL h, con
       swprintf_s(lbl, L"%02d", tm.tm_hour);
       swprintf_s(stamp, L"%02d/%02d/%04d  %02d:00", tm.tm_mday, tm.tm_mon + 1, tm.tm_year + 1900,
                  tm.tm_hour);
+    } else if (bucketMinutes >= 15) {
+      swprintf_s(lbl, L"%02d:%02d", tm.tm_hour, tm.tm_min);
+      swprintf_s(stamp, L"%02d/%02d/%04d  %02d:%02d", tm.tm_mday, tm.tm_mon + 1, tm.tm_year + 1900,
+                 tm.tm_hour, tm.tm_min);
     } else {
       swprintf_s(lbl, L"%02d", tm.tm_min);
       swprintf_s(stamp, L"%02d/%02d/%04d  %02d:%02d", tm.tm_mday, tm.tm_mon + 1, tm.tm_year + 1900,
@@ -435,13 +721,16 @@ REAL DrawGlobalOverview(Graphics& g, AppState& state, int w, int h, Font& tiny, 
   const REAL footerHint =
       (!state.expanded && state.viewMode == ViewMode::Overview) ? 36.0f : 22.0f;
 
-  // Reserve 2 graphiques (minute + horaire) + metriques
-  const REAL reservedBelow = 88 + 200 + footerHint;
-  REAL ringSpace = (REAL)h - top - reservedBelow;
-  if (ringSpace < 110) ringSpace = 110;
-  REAL ringR = std::min({innerW * 0.30f, ringSpace * 0.46f, 88.0f});
-  if (ringR < 54) ringR = 54;
+  const REAL metricsStackH = 108.0f;
+  const REAL minChartsH = 118.0f;
+  REAL ringSpace = (REAL)h - top - footerHint - metricsStackH - minChartsH;
+  if (ringSpace < 96) ringSpace = 96;
+  REAL ringR = std::min({innerW * 0.32f, ringSpace * 0.48f, 92.0f});
+  if (ringR < 52) ringR = 52;
   REAL ringThick = std::max(10.0f, ringR * 0.17f);
+
+  const REAL blockW = std::min(innerW, std::max(ringR * 2.2f + 16.0f, 252.0f));
+  const REAL blockX = ((REAL)w - blockW) * 0.5f;
 
   const double pct = state.snapshot.usagePercent;
   const bool alert = state.snapshot.alertTriggered;
@@ -462,13 +751,13 @@ REAL DrawGlobalOverview(Graphics& g, AppState& state, int w, int h, Font& tiny, 
   SolidBrush rose(Color(255, 251, 113, 133));
   if (incl >= 0) {
     swprintf_s(row, incl >= 99.95 && add > 0 ? L"%.0f%%" : L"%.1f%%", incl);
-    rowY = DrawMetricRow(g, margin, rowY, innerW, L"Quota global", row, tiny, muted, white);
+    rowY = DrawMetricRow(g, blockX, rowY, blockW, L"Quota global", row, tiny, muted, white);
   }
   if (add > 0) {
     swprintf_s(row, L"%.1f%%", add);
-    rowY = DrawMetricRow(g, margin, rowY, innerW, L"Additionnel", row, tiny, muted, rose);
+    rowY = DrawMetricRow(g, blockX, rowY, blockW, L"Additionnel", row, tiny, muted, rose);
   } else if (incl >= 0) {
-    rowY = DrawMetricRow(g, margin, rowY, innerW, L"Additionnel", L"0%", tiny, muted, sky);
+    rowY = DrawMetricRow(g, blockX, rowY, blockW, L"Additionnel", L"0%", tiny, muted, sky);
   }
 
   if (st.daysRemaining > 0) {
@@ -485,41 +774,45 @@ REAL DrawGlobalOverview(Graphics& g, AppState& state, int w, int h, Font& tiny, 
     wcsncpy_s(line, L"Cycle en cours", _TRUNCATE);
   }
 
-  DrawPill(g, RectF(margin, rowY + 2, innerW, 26), line, tiny, Color(32, 16, 185, 129),
+  DrawPill(g, RectF(blockX, rowY + 2, blockW, 26), line, tiny, Color(32, 16, 185, 129),
            Color(60, 52, 211, 153), Color(255, 110, 231, 183));
   REAL bottom = rowY + 34;
   if (!state.snapshot.planName.empty()) {
     std::wstring plan(state.snapshot.planName.begin(), state.snapshot.planName.end());
     swprintf_s(line, L"Forfait %s", plan.c_str());
-    g.DrawString(line, -1, &tiny, PointF(margin, bottom - 2), &sky);
+    StringFormat planFmt;
+    planFmt.SetAlignment(StringAlignmentCenter);
+    planFmt.SetLineAlignment(StringAlignmentNear);
+    g.DrawString(line, -1, &tiny, RectF(blockX, bottom - 2, blockW, 14), &planFmt, &sky);
     bottom += 16;
   }
   (void)amber;
 
-  REAL chartTop = bottom + 4;
+  REAL chartTop = bottom + 8;
   REAL chartBudget = (REAL)h - chartTop - footerHint;
-  if (chartBudget < 90) return bottom + 4;
+  if (chartBudget < 52) return bottom + 4;
 
   std::vector<double> perMinute = state.minuteTokenBuckets;
   if (perMinute.empty()) perMinute.assign(180, 0);
   AdaptiveRealtime rt = BuildAdaptiveRealtime(perMinute);
 
-  std::vector<double> hourly = state.hourlyTokenBuckets;
-  if (hourly.empty()) hourly.assign(24, 0);
-
-  const int activeHours = CountActiveBuckets(hourly);
-  const int hourBucket = (activeHours >= 8) ? 60 : 120;
-  std::vector<double> hourSeries =
-      (hourBucket == 60) ? hourly : MergeBuckets(hourly, 2);
-  if (hourBucket == 60 && hourSeries.size() > 12)
-    hourSeries = std::vector<double>(hourSeries.end() - 12, hourSeries.end());
+  std::vector<double> hourSeries = state.quarterHourTokenBuckets;
+  int hourBucketMin = 15;
+  if (hourSeries.empty()) {
+    std::vector<double> hourly = state.hourlyTokenBuckets;
+    if (hourly.empty()) hourly.assign(24, 0);
+    hourSeries = hourly;
+    hourBucketMin = 60;
+  }
 
   const REAL titleH = 16;
   const REAL gap = 10;
-  const bool showHour = chartBudget >= 170;
-  REAL minuteH = showHour ? std::max(72.0f, (chartBudget - titleH * 2 - gap) * 0.52f)
-                          : std::max(90.0f, chartBudget - titleH - 4);
-  REAL hourH = showHour ? std::max(64.0f, chartBudget - minuteH - titleH * 2 - gap) : 0;
+  const bool showHour = chartBudget >= 168;
+  REAL minuteH = showHour ? std::max(70.0f, (chartBudget - titleH * 2 - gap) * 0.52f)
+                          : std::max(48.0f, chartBudget - titleH - 4);
+  REAL hourH = showHour ? std::max(58.0f, chartBudget - minuteH - titleH * 2 - gap) : 0;
+  if (!showHour && minuteH > chartBudget - titleH)
+    minuteH = std::max(44.0f, chartBudget - titleH - 2);
 
   wchar_t rtTitle[80];
   if (rt.bucketMinutes <= 1)
@@ -540,11 +833,14 @@ REAL DrawGlobalOverview(Graphics& g, AppState& state, int w, int h, Font& tiny, 
   chartTop += minuteH + gap;
 
   if (showHour && hourH > 0) {
-    const wchar_t* title =
-        hourBucket == 60 ? L"Tokens / heure (12 h)" : L"Tokens / 2 heures (24 h)";
-    g.DrawString(title, -1, &small, PointF(margin, chartTop), &white);
+    wchar_t hourTitle[72];
+    if (hourBucketMin >= 60)
+      swprintf_s(hourTitle, L"Tokens / heure (%d h)", (int)hourSeries.size());
+    else
+      swprintf_s(hourTitle, L"Tokens / %d min (12 h)", hourBucketMin);
+    g.DrawString(hourTitle, -1, &small, PointF(margin, chartTop), &white);
     chartTop += titleH;
-    DrawBucketLineChart(g, margin, chartTop, innerW, hourH, hourSeries, hourBucket, tiny, muted, &state);
+    DrawBucketLineChart(g, margin, chartTop, innerW, hourH, hourSeries, hourBucketMin, tiny, muted, &state);
     chartTop += hourH + 4;
   }
   return chartTop;
@@ -670,19 +966,130 @@ void DrawStatsView(Graphics& g, AppState& state, int w, int h, Font& tiny, Font&
     chart14H = std::max(chartMin14, chartsBudget - titleH - 4);
   }
 
-  // 1) 14 jours toujours en premier — somme tokens
+  // 1) 14 jours — points toutes les 6 h
+  const bool chartTokens = DaysHaveTokenTotals(last14);
   if (!last14.empty()) {
-    g.DrawString(L"Tokens, 14 derniers jours", -1, &small, PointF(margin, y), &white);
+    g.DrawString(chartTokens ? L"Tokens, 14 derniers jours" : L"Quota (%), 14 derniers jours", -1, &small,
+                 PointF(margin, y), &white);
     y += titleH;
-    DrawDailyLineChart(g, margin, y, innerW, chart14H, last14, tiny, muted, &state);
+    DrawDailyHistoryChart(g, margin, y, innerW, chart14H, last14, tiny, muted, &state);
     y += chart14H + blockGap;
   }
 
   // 2) mois (30 j)
   if (chartMonthH > 0 && !month.empty()) {
-    g.DrawString(L"Tokens, 30 derniers jours", -1, &small, PointF(margin, y), &white);
+    const bool monthTokens = DaysHaveTokenTotals(month);
+    g.DrawString(monthTokens ? L"Tokens, 30 derniers jours" : L"Quota (%), 30 derniers jours", -1, &small,
+                 PointF(margin, y), &white);
     y += titleH;
-    DrawDailyLineChart(g, margin, y, innerW, chartMonthH, month, tiny, muted, &state);
+    DrawDailyHistoryChart(g, margin, y, innerW, chartMonthH, month, tiny, muted, &state);
+  }
+}
+
+static void FormatTokensBrief(double tokens, wchar_t* buf, size_t n) {
+  if (tokens < 0 || tokens == 0) {
+    wcsncpy_s(buf, n, L"-", _TRUNCATE);
+    return;
+  }
+  if (tokens >= 1000000.0) swprintf_s(buf, n, L"%.1f M", tokens / 1000000.0);
+  else if (tokens >= 1000.0) swprintf_s(buf, n, L"%.0f k", tokens / 1000.0);
+  else swprintf_s(buf, n, L"%.0f", tokens);
+}
+
+void DrawAccountsView(Graphics& g, AppState& state, int w, int h, Font& tiny, Font& small,
+                      SolidBrush& white, SolidBrush& muted, SolidBrush& mint, SolidBrush& sky) {
+  const REAL margin = 14;
+  const REAL innerW = (REAL)w - 2 * margin;
+  const REAL top = 82;
+  const REAL footerReserve = 14.0f;
+
+  auto accounts = HistoryStore::Instance().ListAccountOverviews(state.accountEmail);
+  auto multi =
+      HistoryStore::Instance().GetMultiAccountTokenSeries(30, state.accountEmail, 3);
+
+  g.DrawString(L"Comptes enregistres ici", -1, &small, PointF(margin, top), &white);
+  REAL y = top + 20;
+
+  if (accounts.empty()) {
+    g.DrawString(L"Ouvre Cursor avec un compte : les valeurs s'ajoutent au fil des synchros.", -1,
+                 &tiny, RectF(margin, y, innerW, 40), nullptr, &muted);
+    return;
+  }
+
+  const REAL rowH = 42;
+  const int maxRows = 3;
+  int shown = 0;
+  SolidBrush rose(Color(255, 251, 113, 133));
+  for (const auto& acc : accounts) {
+    if (shown >= maxRows) break;
+    Color stroke =
+        acc.isActive ? Color(100, 52, 211, 153) : Color(40, 255, 255, 255);
+    Color fill = acc.isActive ? Color(40, 16, 185, 129) : Color(28, 255, 255, 255);
+    DrawRoundRect(g, RectF(margin, y, innerW, rowH - 4), 10, fill, stroke);
+
+    std::wstring mail(acc.email.begin(), acc.email.end());
+    if (mail.size() > 28) mail = mail.substr(0, 26) + L"…";
+    g.DrawString(mail.c_str(), -1, &tiny, PointF(margin + 10, y + 6), acc.isActive ? &mint : &white);
+
+    wchar_t pct[24];
+    if (acc.latestUsagePercent >= 0)
+      swprintf_s(pct, L"%.0f %%", acc.latestUsagePercent);
+    else
+      wcsncpy_s(pct, L"-", _TRUNCATE);
+
+    wchar_t tok[24];
+    FormatTokensBrief(acc.latestTokens, tok, 24);
+
+    StringFormat farFmt;
+    farFmt.SetAlignment(StringAlignmentFar);
+    farFmt.SetLineAlignment(StringAlignmentNear);
+    wchar_t right[64];
+    swprintf_s(right, L"%s  ·  %s", pct, tok);
+    g.DrawString(right, -1, &tiny, RectF(margin + 8, y + 6, innerW - 16, 18), &farFmt,
+                 acc.latestUsagePercent >= 90 ? &rose : &sky);
+
+    if (acc.isActive) {
+      g.DrawString(L"session actuelle", -1, &tiny, PointF(margin + 10, y + 22), &muted);
+    } else if (!acc.planName.empty()) {
+      std::wstring plan(acc.planName.begin(), acc.planName.end());
+      g.DrawString(plan.c_str(), -1, &tiny, PointF(margin + 10, y + 22), &muted);
+    }
+    y += rowH;
+    ++shown;
+  }
+
+  if ((int)accounts.size() > maxRows) {
+    wchar_t more[48];
+    swprintf_s(more, L"+%d autre(s) compte(s) dans l'historique", (int)accounts.size() - maxRows);
+    g.DrawString(more, -1, &tiny, PointF(margin, y), &muted);
+    y += 16;
+  }
+
+  y += 8;
+  const REAL titleH = 17;
+  const REAL chartMin = 120;
+  REAL chartH = (REAL)h - footerReserve - y - titleH - 18;
+  if (chartH < chartMin) chartH = chartMin;
+
+  const wchar_t* chartTitle = multi.chartAsPercent ? L"Quota du cycle (%) · 30 jours"
+                                                   : L"Tokens / jour · 30 jours";
+  g.DrawString(chartTitle, -1, &small, PointF(margin, y), &white);
+  y += titleH;
+  g.DrawString(L"3 comptes · points relies (chute = nouveau cycle)", -1, &tiny, PointF(margin, y), &muted);
+  y += 14;
+
+  static const Color kSeriesColors[] = {
+      Color(255, 52, 211, 153), Color(255, 56, 189, 248), Color(255, 251, 191, 36),
+      Color(255, 251, 113, 133), Color(255, 167, 139, 250),
+  };
+
+  DrawMultiLineSeriesChart(g, margin, y, innerW, chartH, multi.dayLabels, multi.tokenValuesByAccount,
+                           multi.legendLabels, kSeriesColors, 3, tiny, muted, &state,
+                           multi.chartAsPercent, &multi.dates, multi.chartAsPercent);
+
+  if (multi.tokenValuesByAccount.size() < 2) {
+    g.DrawString(L"Connecte un autre compte Cursor pour une 2e courbe.", -1, &tiny,
+                 PointF(margin, y + chartH + 4), &muted);
   }
 }
 
@@ -720,19 +1127,34 @@ int HitTestTab(int windowW, int x, int y) {
   const int tabY0 = 50;
   const int tabY1 = 76;
   if (y < tabY0 || y >= tabY1) return -1;
-  const int tabW = (windowW - 40) / 2;
-  if (x < 10 || x >= 10 + tabW * 2) return -1;
+  const int kTabs = 3;
+  const int tabW = (windowW - 40) / kTabs;
+  if (x < 10 || x >= 10 + tabW * kTabs) return -1;
+  if ((x - 10) / tabW >= kTabs) return -1;
   return (x - 10) / tabW;
 }
 
 int HitTestChartPoint(const AppState& state, int x, int y) {
   const float r2 = 11.0f * 11.0f;
+  const float colR2 = 22.0f * 22.0f;
   int best = -1;
-  float bestD = r2;
+  float bestD = colR2;
+  const bool inChart = PointInChartArea(state, x, y);
   for (int i = 0; i < (int)state.chartHits.size(); ++i) {
-    float dx = state.chartHits[i].x - (float)x;
-    float dy = state.chartHits[i].y - (float)y;
-    float d = dx * dx + dy * dy;
+    const auto& hit = state.chartHits[i];
+    float dx = hit.x - (float)x;
+    float dy = hit.y - (float)y;
+    const bool column = hit.hitHalfWidth > 0.5f;
+    const bool grouped = !hit.accountLines.empty();
+    float d;
+    if ((column || grouped) && inChart) {
+      const float half = column ? hit.hitHalfWidth : 24.0f;
+      if (std::fabs(dx) > half) continue;
+      d = dx * dx + dy * dy * 0.1f;
+    } else {
+      d = dx * dx + dy * dy;
+      if (d > r2) continue;
+    }
     if (d <= bestD) {
       bestD = d;
       best = i;
@@ -748,45 +1170,107 @@ bool PointInChartArea(const AppState& state, int x, int y) {
   return false;
 }
 
-static void DrawChartPopover(Graphics& g, const ChartHoverPoint& hp, Font& tiny) {
-  wchar_t val[40];
-  FormatAxisValue(hp.value, hp.asPercent, val, 40);
+static void DrawChartPopover(Graphics& g, const ChartHoverPoint& hp, Font& tiny, int windowW) {
+  const bool multi = !hp.accountLines.empty();
+  wchar_t val[48];
+  if (!multi) FormatHoverValueLine(hp, val, 48);
 
   const std::wstring& when = !hp.stamp.empty() ? hp.stamp : hp.xLabel;
   wchar_t line1[64];
-  wchar_t line2[48];
   if (!when.empty())
-    wcsncpy_s(line1, when.c_str(), _TRUNCATE);
+    swprintf_s(line1, L"%s", when.c_str());
   else
-    wcsncpy_s(line1, L"Point", _TRUNCATE);
-  wcsncpy_s(line2, val, _TRUNCATE);
+    wcsncpy_s(line1, L"Date inconnue", _TRUNCATE);
 
-  RectF m1, m2;
+  const bool hasDetail = !multi && !hp.detail.empty();
+  RectF m1;
   g.MeasureString(line1, -1, &tiny, PointF(0, 0), &m1);
-  g.MeasureString(line2, -1, &tiny, PointF(0, 0), &m2);
   const REAL padX = 12;
   const REAL padY = 7;
-  const REAL gap = 2;
-  const REAL bw = std::max(m1.Width, m2.Width) + padX * 2;
-  const REAL bh = m1.Height + m2.Height + gap + padY * 2;
+  const REAL gap = 3;
+  const REAL rowH = 14;
+  REAL bw = m1.Width;
+  if (!multi) {
+    RectF m2, m3;
+    g.MeasureString(val, -1, &tiny, PointF(0, 0), &m2);
+    bw = std::max(bw, m2.Width);
+    if (hasDetail) {
+      g.MeasureString(hp.detail.c_str(), -1, &tiny, PointF(0, 0), &m3);
+      bw = std::max(bw, m3.Width);
+    }
+  } else {
+    for (const auto& row : hp.accountLines) {
+      RectF mr;
+      g.MeasureString(row.c_str(), -1, &tiny, PointF(0, 0), &mr);
+      bw = std::max(bw, mr.Width);
+    }
+  }
+  bw = std::min(bw + padX * 2, 248.0f);
+  REAL bh = m1.Height + padY * 2 + gap;
+  if (multi)
+    bh += (REAL)hp.accountLines.size() * rowH;
+  else {
+    bh += rowH;
+    if (hasDetail) bh += rowH + gap;
+  }
   REAL bx = hp.x - bw / 2;
-  REAL by = hp.y - bh - 14;
-  if (bx < 8) bx = 8;
+  if (windowW > 0) {
+    if (bx < 8) bx = 8;
+    if (bx + bw > (REAL)windowW - 8) bx = (REAL)windowW - 8 - bw;
+  }
+  REAL by = hp.y - bh - 12;
+  if (hp.tipMinY > 0 && by < hp.tipMinY) by = std::min(hp.y + 14, hp.crossY1 - bh - 6);
   if (by < 8) by = hp.y + 14;
 
-  DrawRoundRect(g, RectF(bx, by, bw, bh), 8, Color(235, 15, 23, 36), Color(120, 52, 211, 153));
+  if (hp.crossY1 > hp.crossY0 && !hp.markerYs.empty()) {
+    Pen guide(Color(90, 100, 116, 139), 1.0f);
+    guide.SetDashStyle(DashStyleDash);
+    g.DrawLine(&guide, hp.x, hp.crossY0, hp.x, hp.crossY1);
+    for (size_t m = 0; m < hp.markerYs.size(); ++m) {
+      Color c = m < hp.markerColors.size() ? ColorFromArgb(hp.markerColors[m]) : Color(255, 52, 211, 153);
+      SolidBrush ring(c);
+      g.FillEllipse(&ring, RectF(hp.x - 4.5f, hp.markerYs[m] - 4.5f, 9, 9));
+      SolidBrush core(Color(255, 12, 16, 24));
+      g.FillEllipse(&core, RectF(hp.x - 2.0f, hp.markerYs[m] - 2.0f, 4, 4));
+    }
+  }
+
+  DrawRoundRect(g, RectF(bx, by, bw, bh), 8, Color(248, 15, 23, 36), Color(100, 52, 211, 153));
   SolidBrush stampBrush(Color(220, 148, 163, 184));
   SolidBrush valueBrush(Color(255, 236, 253, 245));
-  StringFormat fmt;
-  fmt.SetAlignment(StringAlignmentCenter);
-  fmt.SetLineAlignment(StringAlignmentNear);
-  g.DrawString(line1, -1, &tiny, RectF(bx, by + padY, bw, m1.Height + 2), &fmt, &stampBrush);
-  g.DrawString(line2, -1, &tiny, RectF(bx, by + padY + m1.Height + gap, bw, m2.Height + 2), &fmt, &valueBrush);
+  SolidBrush detailBrush(Color(200, 148, 163, 184));
+  StringFormat centerFmt;
+  centerFmt.SetAlignment(StringAlignmentCenter);
+  centerFmt.SetLineAlignment(StringAlignmentNear);
+  StringFormat leftFmt;
+  leftFmt.SetAlignment(StringAlignmentNear);
+  leftFmt.SetLineAlignment(StringAlignmentNear);
+  REAL cy = by + padY;
+  g.DrawString(line1, -1, &tiny, RectF(bx, cy, bw, m1.Height + 2), &centerFmt, &stampBrush);
+  cy += m1.Height + gap;
+  if (multi) {
+    for (size_t ri = 0; ri < hp.accountLines.size(); ++ri) {
+      Color c = ri < hp.markerColors.size() ? ColorFromArgb(hp.markerColors[ri]) : Color(255, 52, 211, 153);
+      SolidBrush sw(c);
+      g.FillEllipse(&sw, RectF(bx + 10, cy + 4, 7, 7));
+      g.DrawString(hp.accountLines[ri].c_str(), -1, &tiny, RectF(bx + 22, cy, bw - 30, rowH), &leftFmt,
+                   &valueBrush);
+      cy += rowH;
+    }
+  } else {
+    g.DrawString(val, -1, &tiny, RectF(bx, cy, bw, rowH), &centerFmt, &valueBrush);
+    if (hasDetail) {
+      cy += rowH + gap;
+      g.DrawString(hp.detail.c_str(), -1, &tiny, RectF(bx, cy, bw, rowH), &centerFmt, &detailBrush);
+    }
+  }
 
-  SolidBrush ring(Color(255, 52, 211, 153));
-  g.FillEllipse(&ring, RectF(hp.x - 5.5f, hp.y - 5.5f, 11, 11));
-  SolidBrush core(Color(255, 248, 250, 252));
-  g.FillEllipse(&core, RectF(hp.x - 2.5f, hp.y - 2.5f, 5, 5));
+  if (!multi) {
+    SolidBrush ring(Color(255, 52, 211, 153));
+    g.FillEllipse(&ring, RectF(hp.x - 5.5f, hp.y - 5.5f, 11, 11));
+    SolidBrush core(Color(255, 248, 250, 252));
+    g.FillEllipse(&core, RectF(hp.x - 2.5f, hp.y - 2.5f, 5, 5));
+  }
 }
 
 void PaintWidget(HWND hwnd, HDC hdc, AppState& state) {
@@ -839,14 +1323,19 @@ void PaintWidget(HWND hwnd, HDC hdc, AppState& state) {
 
   if (!state.accountEmail.empty()) {
     std::wstring mail(state.accountEmail.begin(), state.accountEmail.end());
-    if (mail.size() > 34) mail = mail.substr(0, 32) + L"..";
-    g.DrawString(mail.c_str(), -1, &tiny, PointF(14, 28), &muted);
+    StringFormat mailFmt;
+    mailFmt.SetTrimming(StringTrimmingEllipsisCharacter);
+    mailFmt.SetFormatFlags(StringFormatFlagsNoWrap);
+    g.DrawString(mail.c_str(), -1, &tiny, RectF(14, 28, (REAL)w - 58, 16), &mailFmt, &muted);
   }
 
   const REAL tabY = 50.0f;
-  const REAL tabW = (REAL)((w - 40) / 2);
-  DrawTab(g, RectF(10, tabY, tabW - 6, 26), L"Global", state.viewMode == ViewMode::Overview);
-  DrawTab(g, RectF(10 + tabW, tabY, tabW - 6, 26), L"Stats", state.viewMode == ViewMode::Statistics);
+  const REAL tabW = (REAL)((w - 40) / 3);
+  DrawTab(g, RectF(10, tabY, tabW - 4, 26), L"Actuel", state.viewMode == ViewMode::Overview);
+  DrawTab(g, RectF(10 + tabW, tabY, tabW - 4, 26), L"Historique",
+          state.viewMode == ViewMode::Statistics);
+  DrawTab(g, RectF(10 + tabW * 2, tabY, tabW - 4, 26), L"Comptes",
+          state.viewMode == ViewMode::Accounts);
 
   wchar_t line[180];
   wchar_t a[40], b[40];
@@ -856,8 +1345,10 @@ void PaintWidget(HWND hwnd, HDC hdc, AppState& state) {
   if (state.viewMode == ViewMode::Overview) {
     overviewBottom =
         DrawGlobalOverview(g, state, w, h, tiny, small, mono, hero, white, muted, mint, sky, amber);
-  } else {
+  } else if (state.viewMode == ViewMode::Statistics) {
     DrawStatsView(g, state, w, h, tiny, mono, small, white, muted, mint, sky, amber);
+  } else {
+    DrawAccountsView(g, state, w, h, tiny, small, white, muted, mint, sky);
   }
 
   if (!state.statusError.empty() || !state.tokenOk) {
@@ -867,7 +1358,7 @@ void PaintWidget(HWND hwnd, HDC hdc, AppState& state) {
     if (err.size() > 32) err = err.substr(0, 30) + L"..";
     g.DrawString(err.c_str(), -1, &small, PointF(12, (REAL)h - 26), &danger);
   } else if (!state.expanded && state.viewMode == ViewMode::Overview) {
-    g.DrawString(L"Double-clic pour le detail · stats dans l'onglet", -1, &tiny, PointF(14, (REAL)h - 38),
+    g.DrawString(L"Double-clic pour le detail · historique dans l'onglet", -1, &tiny, PointF(14, (REAL)h - 38),
                  &muted);
   }
 
@@ -914,7 +1405,7 @@ void PaintWidget(HWND hwnd, HDC hdc, AppState& state) {
   if (state.mouseX >= 0 && state.mouseY >= 0)
     state.hoverHit = HitTestChartPoint(state, state.mouseX, state.mouseY);
   if (state.hoverHit >= 0 && state.hoverHit < (int)state.chartHits.size())
-    DrawChartPopover(g, state.chartHits[state.hoverHit], tiny);
+    DrawChartPopover(g, state.chartHits[state.hoverHit], tiny, w);
 
   Graphics screen(hdc);
   screen.DrawImage(&buffer, 0, 0, w, h);
